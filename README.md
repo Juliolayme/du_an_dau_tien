@@ -5,12 +5,19 @@
 |---|---|
 | `bigo_kaggle_auto.ipynb` | Kaggle: tự quét tab Việt Nam, lọc nữ theo hồ sơ, AI (SigLIP) chọn phòng "trò chuyện" rồi tự ghi. ID trong `USERNAMES` được ưu tiên cao, ghi suốt phiên. |
 | `bigo_kaggle.ipynb` | Kaggle: chỉ ghi danh sách cố định `USERNAMES`, không quét tìm thêm (`AUTO_PICK = False`). Cùng code với bản auto: gộp video trong lúc ghi, tự khởi động lại rust-srec. |
-| `usernames.txt` | Danh sách ID ghi cố định, được đưa vào `bigo_kaggle.ipynb` khi sinh notebook. |
+| `usernames.txt` | Danh sách ID ghi cố định, dùng cho cả `bigo_kaggle.ipynb` và GitHub Actions (`record.yml`). |
 | `kaggle_recover_cell.py` | Ô cuối độc lập: dừng ghi, gộp video `<nickname> - <tiêu đề> - <ngày giờ>.mp4`, nén zip để tải. |
 | `scratchpad.ipynb` | Bản Colab. |
 | `tools/make_nb_kaggle_auto.py` | Sinh lại 2 notebook Kaggle: `python tools/make_nb_kaggle_auto.py bigo_kaggle_auto.ipynb` và `... bigo_kaggle.ipynb fixed` |
+| `tools/record_gha.py` | Script ghi hình cố định trên Linux/GitHub Actions: chạy `rust-srec`, tự gộp phiên `.mp4` và nén `.zip`. |
 
 Trên Kaggle: bật Internet, chạy bằng **Save Version → Save & Run All** để giữ file trong `/kaggle/working`.
+
+## Ghi hình trực tiếp bằng GitHub Actions
+Workflow `.github/workflows/record.yml` (**Record Bigo Live**) chạy thủ công qua tab **Actions → Record Bigo Live → Run workflow**:
+- Tải `rust-srec-v0.9.0` (Linux) + `ffmpeg`, đọc danh sách ID từ `usernames.txt` (hoặc ghi đè bằng ô `usernames`).
+- Ghi tối đa ~5 giờ/lần (`record_hours`, mặc định `5.0`, giới hạn job 6 giờ của GitHub Actions), tự gộp thành `.mp4` và nén `.zip` (≤ `1.8 GB`/file).
+- Tải kết quả về qua **GitHub Actions Artifact** (mặc định) hoặc **GitHub Release** (`upload_target = release`).
 
 Ghi hình dùng [rust-srec](https://github.com/hua0512/rust-srec) (notebook tự tải bản phát hành; không nằm trong repo này).
 

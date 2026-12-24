@@ -1,0 +1,105 @@
+name: Record Bigo Live
+
+on:
+  workflow_dispatch:
+    inputs:
+      record_hours:
+        description: "Số giờ ghi (tối đa ~5.3 giờ do giới hạn 6 giờ của GitHub Actions)"
+        required: false
+        default: "5.0"
+      max_output_gb:
+        description: "Dừng ghi khi thư mục video đạt ngưỡng GB"
+        required: false
+        default: "10.0"
+      zip_part_gb:
+        description: "Dung lượng tối đa mỗi file zip (GB)"
+        required: false
+        default: "1.8"
+      usernames:
+        description: "Ghi đè danh sách ID (để trống = dùng toàn bộ usernames.txt)"
+        required: false
+        default: ""
+      upload_target:
+        description: "Nơi lưu file zip sau khi ghi"
+        type: choice
+        options:
+          - artifact
+          - release
+        default: artifact
+      retention_days:
+        description: "Số ngày giữ Artifact (khi chọn artifact)"
+        required: false
+        default: "7"
+
+permissions:
+  contents: write
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      SREC_RELEASE: rust-srec-v0.9.0
+      WORK_DIR: /tmp/bigo_gha
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài ffmpeg, requests và tải rust-srec
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q requests
+          mkdir -p "$WORK_DIR/bin" "$WORK_DIR/records" "$WORK_DIR/zips" "$WORK_DIR/srec_home"
+          curl -sSL -o "$WORK_DIR/bin/rust-srec" \
+            "https://github.com/hua0512/rust-srec/releases/download/${SREC_RELEASE}/rust-srec-x86_64-unknown-linux-gnu"
+          chmod +x "$WORK_DIR/bin/rust-srec"
+
+      - name: Ghi hình và gộp video
+        run: |
+          python -u tools/record_gha.py \
+            --srec "$WORK_DIR/bin/rust-srec" \
+            --usernames-file usernames.txt \
+            --usernames "${{ inputs.usernames }}" \
+            --save-dir "$WORK_DIR/records" \
+            --zip-dir "$WORK_DIR/zips" \
+            --srec-home "$WORK_DIR/srec_home" \
+            --record-hours "${{ inputs.record_hours }}" \
+            --max-output-gb "${{ inputs.max_output_gb }}" \
+            --zip-part-gb "${{ inputs.zip_part_gb }}"
+
+      - name: Kiểm tra file zip đầu ra
+        id: check_zips
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=("$WORK_DIR/zips"/*.zip)
+          if [ ${#files[@]} -gt 0 ]; then
+            echo "has_zips=true" >> "$GITHUB_OUTPUT"
+            ls -lh "${files[@]}"
+          else
+            echo "has_zips=false" >> "$GITHUB_OUTPUT"
+            echo "Không có file zip nào được tạo."
+          fi
+
+      - name: Tải lên GitHub Actions Artifact
+        if: always() && steps.check_zips.outputs.has_zips == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bigo-videos-${{ github.run_id }}
+          path: /tmp/bigo_gha/zips/*.zip
+          retention-days: ${{ inputs.retention_days }}
+          compression-level: 0
+
+      - name: Tạo GitHub Release đính kèm file zip
+        if: always() && steps.check_zips.outputs.has_zips == 'true' && inputs.upload_target == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="rec-$(TZ=Asia/Ho_Chi_Minh date +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
+          gh release create "$TAG" "$WORK_DIR"/zips/*.zip \
+            --title "Bigo Live ${TAG}" \
+            --notes "Ghi tự động qua GitHub Actions (run #${GITHUB_RUN_NUMBER})."
