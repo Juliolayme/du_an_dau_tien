@@ -1,4 +1,4 @@
-import json, os, sys
+import json, os, re, sys
 
 cells = []
 
@@ -550,12 +550,15 @@ except KeyboardInterrupt:
 code(RECOVER)
 
 if len(sys.argv) > 2 and sys.argv[2] == "fixed":
+    ids_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "usernames.txt")
+    FIXED_IDS = [l.strip() for l in open(ids_file, encoding="utf-8") if l.strip() and not l.lstrip().startswith("#")]
+    assert FIXED_IDS and all(re.fullmatch(r"[A-Za-z0-9._-]+", u) for u in FIXED_IDS), "usernames.txt: ID không hợp lệ"
     cells[0]["source"] = FIXED_INTRO.strip("\n")
     cfg = cells[1]["source"]
     for a, b in (("AUTO_PICK       = True ", "AUTO_PICK       = False"),
                  ('USERNAMES       = []      # ID ghi cố định (phần sau bigo.tv/), ví dụ ["mie55555"]: ưu tiên cao, ghi suốt phiên, không giới hạn phút\n',
                   'USERNAMES       = [       # ID ghi cố định (phần sau bigo.tv/), mỗi người một dòng; ghi suốt phiên, không giới hạn phút\n'
-                  '    "mie55555",\n]\n')):
+                  + "".join(f'    "{u}",\n' for u in FIXED_IDS) + ']\n')):
         assert a in cfg, a; cfg = cfg.replace(a, b, 1)
     cells[1]["source"] = cfg
 

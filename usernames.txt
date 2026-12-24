@@ -1,0 +1,20 @@
+# Danh sách ID ghi cố định (phần sau bigo.tv/), mỗi dòng một ID. Dòng bắt đầu bằng # bị bỏ qua.
+# Sửa xong chạy: python tools/make_nb_kaggle_auto.py bigo_kaggle.ipynb fixed
+tho_pali2
+1148833092
+1151937059
+bearbabyx
+BN203
+0972vt
+mymi.iu
+Thoyeu7379
+chumxinhiu
+Sam.iu688
+huyen6969
+Pofo17
+lyyheoo3012
+nonnon9x
+H2589
+Vy_Bae
+hongngoc3204
+quynhnhu99xx

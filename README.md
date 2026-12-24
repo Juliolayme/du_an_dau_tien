@@ -5,6 +5,7 @@
 |---|---|
 | `bigo_kaggle_auto.ipynb` | Kaggle: tự quét tab Việt Nam, lọc nữ theo hồ sơ, AI (SigLIP) chọn phòng "trò chuyện" rồi tự ghi. ID trong `USERNAMES` được ưu tiên cao, ghi suốt phiên. |
 | `bigo_kaggle.ipynb` | Kaggle: chỉ ghi danh sách cố định `USERNAMES`, không quét tìm thêm (`AUTO_PICK = False`). Cùng code với bản auto: gộp video trong lúc ghi, tự khởi động lại rust-srec. |
+| `usernames.txt` | Danh sách ID ghi cố định, được đưa vào `bigo_kaggle.ipynb` khi sinh notebook. |
 | `kaggle_recover_cell.py` | Ô cuối độc lập: dừng ghi, gộp video `<nickname> - <tiêu đề> - <ngày giờ>.mp4`, nén zip để tải. |
 | `scratchpad.ipynb` | Bản Colab. |
 | `tools/make_nb_kaggle_auto.py` | Sinh lại 2 notebook Kaggle: `python tools/make_nb_kaggle_auto.py bigo_kaggle_auto.ipynb` và `... bigo_kaggle.ipynb fixed` |
