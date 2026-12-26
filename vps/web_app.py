@@ -35,6 +35,7 @@ from pydantic import BaseModel
 # Tái sử dụng hàm xử lý media/highlight/rust-srec từ record_vps.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bandwidth as bw  # noqa: E402
+import push  # noqa: E402
 import record_vps as rv  # noqa: E402
 import review_store as rs  # noqa: E402
 import youtube_upload as yt  # noqa: E402
@@ -97,6 +98,10 @@ class Manager:
         self.bandwidth = bw.BandwidthMeter(
             self.work_dir / "bandwidth.json", rs.env_limit("BANDWIDTH_QUOTA_GB", 1536))
         self._bw_thread: threading.Thread | None = None
+        self.push = push.Notifier(
+            push.PushStore(self.work_dir / "push.db"), yt.secrets_dir() / "vapid.json",
+            # Apple bắt buộc có địa chỉ liên hệ hợp lệ (https: hoặc mailto:)
+            os.environ.get("VAPID_SUBJECT") or "https://bigo-live.duckdns.org", self._alert_status, self.log)
         self.hold = ""  # lý do đang ngừng bắt đầu phiên mới
         self._cap: int | None = None
         self._cut: set[str] = set()  # đang bị cắt ngang để nhường VIP
@@ -108,6 +113,12 @@ class Manager:
         self._od_cache: tuple[float, dict] = (0.0, {})
         self._worker_thread: threading.Thread | None = None
         self._monitor_thread: threading.Thread | None = None
+
+    def _alert_status(self) -> tuple:
+        return (
+            self.bandwidth.summary()["percent"], datetime.datetime.now(VN).strftime("%Y-%m"),
+            shutil.disk_usage(self.work_dir).free / 1e9, float(self.settings["min_free_gb"]),
+        )
 
     def _load_json(self, path: Path, default):
         if path.exists():
@@ -169,6 +180,7 @@ class Manager:
         threading.Thread(target=self._upload_loop, daemon=True).start()
         self._bw_thread = threading.Thread(target=self.bandwidth.run, args=(self.stop_event, self.log), daemon=True)
         self._bw_thread.start()
+        threading.Thread(target=self.push.run, args=(self.stop_event,), daemon=True).start()
         self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._worker_thread.start()
         if not self.no_srec:
@@ -508,7 +520,9 @@ class Manager:
                 v = self.store.claim_next()
                 if v:
                     self.log(f"⬆ Bắt đầu đăng YouTube: {v['title']}")
-                    yt.process(self.store, v, self.log, self.stop_event)
+                    yt.process(
+                        self.store, v, self.log, self.stop_event,
+                        notify=lambda title, body: self.push.notify(title, body, "review", f"video-{v['id']}"))
             except Exception as e:
                 self.log(f"⚠ Lỗi luồng đăng YouTube: {e!r}")
 
@@ -758,6 +772,20 @@ class ApproveReq(BaseModel):
     tags: list[str] = []
 
 
+class PushKeys(BaseModel):
+    p256dh: str
+    auth: str
+
+
+class PushSubscribeReq(BaseModel):
+    endpoint: str
+    keys: PushKeys
+
+
+class PushUnsubscribeReq(BaseModel):
+    endpoint: str
+
+
 class SettingsReq(BaseModel):
     auto_cut_shorts: bool | None = None
     shorts_only: bool | None = None
@@ -774,7 +802,35 @@ class SettingsReq(BaseModel):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
+
+
+# File của PWA, không cần đăng nhập (danh sách cố định, không phục vụ file nào khác)
+PWA_FILES = {
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/offline.html": ("offline.html", "text/html"),
+    "/icons/icon-180.png": ("icons/icon-180.png", "image/png"),
+    "/icons/icon-192.png": ("icons/icon-192.png", "image/png"),
+    "/icons/icon-512.png": ("icons/icon-512.png", "image/png"),
+    "/apple-touch-icon.png": ("icons/icon-180.png", "image/png"),
+}
+
+
+def _pwa_route(file: str, media_type: str):
+    return lambda: FileResponse(STATIC_DIR / file, media_type=media_type, headers={"Cache-Control": "no-cache"})
+
+
+for _url, (_file, _type) in PWA_FILES.items():
+    app.add_api_route(_url, _pwa_route(_file, _type), methods=["GET"], include_in_schema=False)
+
+
+@app.get("/sw.js", include_in_schema=False)
+def service_worker():
+    h = hashlib.sha256()
+    for f in sorted(p for p in STATIC_DIR.rglob("*") if p.is_file()):
+        h.update(f.read_bytes())
+    js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8").replace("__VERSION__", h.hexdigest()[:12])
+    return Response(js, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.post("/api/login")
@@ -801,6 +857,32 @@ def me(request: Request):
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 def get_status():
     return mgr.system_stats()
+
+
+@app.get("/api/push/key", dependencies=[Depends(require_auth)])
+def api_push_key():
+    return {"public_key": mgr.push.vapid()["public_key"]}
+
+
+@app.post("/api/push/subscribe", dependencies=[Depends(require_auth)])
+def api_push_subscribe(req: PushSubscribeReq):
+    try:
+        mgr.push.store.subscribe(req.endpoint, req.keys.p256dh, req.keys.auth)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/push/unsubscribe", dependencies=[Depends(require_auth)])
+def api_push_unsubscribe(req: PushUnsubscribeReq):
+    mgr.push.store.unsubscribe(req.endpoint)
+    return {"ok": True}
+
+
+@app.post("/api/push/test", dependencies=[Depends(require_auth)])
+def api_push_test():
+    sent, total = mgr.push.deliver("🔔 Gửi thử", "Thông báo của Bigo Recorder đang hoạt động.", "overview", "test")
+    return {"sent": sent, "total": total}
 
 
 @app.get("/api/bandwidth", dependencies=[Depends(require_auth)])

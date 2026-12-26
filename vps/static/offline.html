@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<title>Mất kết nối - Bigo Recorder</title>
+<style>
+  body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;text-align:center;background:#0f172a;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}
+  p{color:#94a3b8;line-height:1.5}
+  button{min-height:48px;padding:0 24px;border:0;border-radius:10px;background:#38bdf8;color:#0f172a;font:inherit;font-weight:700}
+</style>
+</head>
+<body>
+<main>
+  <div style="font-size:48px">📡</div>
+  <h1 style="font-size:22px">Mất kết nối</h1>
+  <p>Không liên lạc được với VPS. Kiểm tra mạng của điện thoại,<br>hoặc VPS đang khởi động lại.</p>
+  <button onclick="retry()">Thử lại</button>
+</main>
+<script>
+// Giữ lại #tab để quay về đúng chỗ
+async function retry(){
+  try { if ((await fetch('/api/me', {cache:'no-store'})).ok) location.replace('/' + location.hash); } catch(_) {}
+}
+window.addEventListener('online', retry);
+setInterval(retry, 5000);
+</script>
+</body>
+</html>

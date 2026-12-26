@@ -41,7 +41,7 @@ def test_notebook_syntax(path):
 
 
 def test_no_media_or_large_files():
-    bad = [p for p in TRACKED if Path(p).suffix.lower() in MEDIA_EXT]
+    bad = [p for p in TRACKED if Path(p).suffix.lower() in MEDIA_EXT and not p.startswith("vps/static/icons/")]
     big = [p for p in TRACKED if (ROOT / p).exists() and (ROOT / p).stat().st_size > MAX_BYTES]
     assert not bad, f"Video/ảnh không được đưa lên repo: {bad}"
     assert not big, f"File lớn hơn {MAX_BYTES // 1000} KB: {big}"

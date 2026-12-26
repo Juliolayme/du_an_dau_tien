@@ -162,8 +162,8 @@ def upload(request, uri: str, on_uri, on_progress, stop) -> dict:
         stop.wait(min(120, 2 ** retries) * (0.5 + random.random() / 2))
 
 
-def process(store, video: dict, log, stop, make_request=build_request):
-    """Upload 1 video đang ở trạng thái uploading và ghi kết quả vào store."""
+def process(store, video: dict, log, stop, make_request=build_request, notify=lambda *_: None):
+    """Upload 1 video đang ở trạng thái uploading và ghi kết quả vào store. notify(title, body) báo kết quả."""
     vid, path = video["id"], store.path(video)
     try:
         if not path.exists():
@@ -176,6 +176,7 @@ def process(store, video: dict, log, stop, make_request=build_request):
         url = f"https://youtu.be/{res['id']}"
         store.publish(vid, url)
         log(f"▶ Đã đăng YouTube: {video['title']} -> {url}")
+        notify("✅ Đã đăng YouTube", f"{video['title']}\n{url}")
         want, got = privacy_status(), (res.get("status") or {}).get("privacyStatus")
         if got and got != want:
             log(f"⚠ YouTube đặt video ở chế độ {got} thay vì {want} (project chưa qua audit?)")
@@ -184,7 +185,9 @@ def process(store, video: dict, log, stop, make_request=build_request):
     except QuotaExceeded:
         store.wait_quota(vid)
         log(f"⏳ Hết quota YouTube, sẽ tự đăng lại hôm sau: {video['title']}")
+        notify("⏳ Hết quota YouTube", f"{video['title']} sẽ tự đăng lại hôm sau.")
     except Exception as e:
         msg = str(e) if isinstance(e, UploadFailed) else f"Lỗi không mong đợi: {e!r}"[:400]
         store.transition(vid, "failed", error=msg)
         log(f"✗ Đăng YouTube lỗi ({video['title']}): {msg}")
+        notify("❌ Đăng YouTube lỗi", f"{video['title']}\n{msg}")

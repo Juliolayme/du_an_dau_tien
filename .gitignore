@@ -11,6 +11,7 @@ scratchpad.backup.ipynb
 *.jpg
 *.jpeg
 *.png
+!vps/static/icons/*.png
 *.webp
 *.lock
 bigo-vietnam-ranking/analysis/_work/
@@ -30,6 +31,7 @@ cookies.txt
 secrets/
 client_secret*.json
 token.json
+vapid.json
 
 # Python
 __pycache__/

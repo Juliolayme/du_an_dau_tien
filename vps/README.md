@@ -54,6 +54,7 @@ Truyền khi chạy `setup.sh`, ví dụ `sudo ADMIN_PASSWORD="..." MAX_GB_PER_D
 | `MAX_VIDEOS_PER_DAY` | `20` | Số video full (MP4 đã ghép) mỗi ngày. `0` = không giới hạn |
 | `MAX_GB_PER_DAY` | `35` | Tổng dung lượng tải về mỗi ngày (GB). `0` = không giới hạn |
 | `BANDWIDTH_QUOTA_GB` | `1536` | Hạn mức băng thông tháng, tính cả vào + ra (gói Lightsail 12$ ở Sydney). `0` = không so hạn mức |
+| `VAPID_SUBJECT` | `https://bigo-live.duckdns.org` | Địa chỉ liên hệ (`https:` hoặc `mailto:`) gửi kèm thông báo đẩy, Apple bắt buộc có |
 | `YT_PRIVACY` | `public` | `public`, `unlisted` hoặc `private` |
 
 Cách tính giới hạn:
@@ -62,6 +63,22 @@ Cách tính giới hạn:
 - Khi suất trong ngày sắp hết, streamer `HIGH` được ghi trước. Phiên `NORMAL` đang ghi không bị cắt ngang.
 - Streamer **VIP** không bị các giới hạn trên chặn (xem bên dưới).
 - Ổ đĩa trống dưới mức `min_free_gb` (2 GB) cũng ngừng ghi phiên mới, vì video chờ duyệt nằm lại trên VPS. Nên duyệt hằng ngày.
+
+## Cài app lên iPhone & bật thông báo
+Cần iOS 16.4 trở lên.
+
+1. Mở **https://bigo-live.duckdns.org** bằng **Safari**.
+2. Bấm **Chia sẻ** → **Thêm vào MH chính** → **Thêm**.
+3. Mở app **Bigo** từ màn hình chính (không phải từ Safari) và đăng nhập lại, vì app không dùng chung đăng nhập với Safari.
+4. Tab **Tổng quan** → **⚙ Cài đặt** → **Bật thông báo** → **Cho phép**.
+5. Bấm **Gửi thử** để kiểm tra.
+
+App sẽ báo khi:
+- Băng thông tháng vượt 70% và 90% hạn mức (mỗi mốc 1 lần/tháng).
+- Ổ đĩa còn dưới 5 GB, và dưới `min_free_gb` (mỗi mức tối đa 1 lần/6 giờ).
+- Video đăng YouTube xong (kèm link), hết quota hoặc lỗi.
+
+Nếu lỡ bấm "Không cho phép": **Cài đặt iPhone → Thông báo → Bigo** để bật lại. Khoá gửi thông báo tự tạo ở `/opt/bigo-vps/secrets/vapid.json`; xoá file này thì mọi thiết bị phải bật lại thông báo.
 
 ## Streamer VIP (luôn ghi)
 Ở tab **Streamers**, đổi cột **Ưu tiên** của ID sang **⭐ VIP**. Khi đó:

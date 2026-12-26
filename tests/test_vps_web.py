@@ -14,6 +14,7 @@ def test_web_dashboard_auth_crud_and_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("USERNAMES_FILE", str(tmp_path / "usernames.txt"))
     monkeypatch.setenv("SREC_HOME", str(tmp_path / "srec"))
     monkeypatch.setenv("DISABLE_SREC", "1")
+    monkeypatch.setenv("YT_SECRETS_DIR", str(tmp_path / "secrets"))
     monkeypatch.setenv("RCLONE_CONFIG", str(tmp_path / "no_rclone.conf"))
 
     sys.modules.pop("web_app", None)
@@ -28,6 +29,17 @@ def test_web_dashboard_auth_crud_and_settings(tmp_path, monkeypatch):
         assert client.get("/api/me").json()["authenticated"] is False
         assert client.get("/api/bandwidth").status_code == 401
 
+        # File PWA mở không cần đăng nhập, API thông báo thì cần
+        for path, kind in [("/manifest.webmanifest", "application/manifest+json"), ("/sw.js", "text/javascript"),
+                           ("/offline.html", "text/html"), ("/icons/icon-180.png", "image/png"),
+                           ("/icons/icon-192.png", "image/png"), ("/icons/icon-512.png", "image/png"),
+                           ("/apple-touch-icon.png", "image/png")]:
+            r = client.get(path)
+            assert r.status_code == 200 and r.headers["content-type"].startswith(kind), path
+        assert "bigo-__VERSION__" not in client.get("/sw.js").text
+        for method, path in [("GET", "key"), ("POST", "subscribe"), ("POST", "unsubscribe"), ("POST", "test")]:
+            assert client.request(method, f"/api/push/{path}", json={"endpoint": "x", "keys": {"p256dh": "", "auth": ""}}).status_code == 401
+
         # Sai mật khẩu -> 401
         assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
 
@@ -37,6 +49,10 @@ def test_web_dashboard_auth_crud_and_settings(tmp_path, monkeypatch):
         r = client.get("/api/bandwidth")
         assert r.status_code == 200 and r.json()["quota_gb"] == 1536 and len(r.json()["days"]) == 30
         assert client.get("/api/me").json()["authenticated"] is True
+
+        bad = {"endpoint": "https://127.0.0.1/x", "keys": {"p256dh": "a", "auth": "b"}}
+        assert client.post("/api/push/subscribe", json=bad).status_code == 400
+        assert client.post("/api/push/test").json() == {"sent": 0, "total": 0}
 
         # Trang chủ HTML tải được
         r = client.get("/")
@@ -123,7 +139,8 @@ def test_hold_disables_idle_streamers_but_not_recording_ones(monkeypatch):
 @pytest.fixture
 def vip(tmp_path, monkeypatch):
     """Manager với 1 VIP, 1 HIGH, 1 NORMAL và rust-srec giả."""
-    for k, v in {"WORK_DIR": tmp_path / "data", "USERNAMES_FILE": tmp_path / "u.txt", "MAX_VIDEOS_PER_DAY": 0}.items():
+    for k, v in {"WORK_DIR": tmp_path / "data", "USERNAMES_FILE": tmp_path / "u.txt", "MAX_VIDEOS_PER_DAY": 0,
+                 "YT_SECRETS_DIR": tmp_path / "secrets"}.items():
         monkeypatch.setenv(k, str(v))
     import vps.web_app as web_app
 

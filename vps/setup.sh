@@ -10,6 +10,7 @@ ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin123}"
 MAX_VIDEOS_PER_DAY="${MAX_VIDEOS_PER_DAY:-20}"
 MAX_GB_PER_DAY="${MAX_GB_PER_DAY:-35}"
 YT_PRIVACY="${YT_PRIVACY:-public}"
+VAPID_SUBJECT="${VAPID_SUBJECT:-https://bigo-live.duckdns.org}"  # địa chỉ liên hệ gửi kèm thông báo đẩy
 BANDWIDTH_QUOTA_GB="${BANDWIDTH_QUOTA_GB:-1536}"  # gói Lightsail 12$ ở Sydney, tính cả vào + ra
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -29,7 +30,7 @@ echo "=== 2. Cài ffmpeg, python3, fastapi/uvicorn, thư viện Google và rclon
 apt-get update -qq
 apt-get install -y -qq ffmpeg curl python3 python3-pip python3-requests ca-certificates
 # starlette >= 0.49.1: FileResponse hỗ trợ HTTP Range và đã vá lỗi DoS qua header Range (CVE-2025-62727)
-PY_PKGS=("fastapi>=0.120.1" "starlette>=0.49.1" uvicorn google-api-python-client google-auth-httplib2 google-auth-oauthlib typing_extensions pyOpenSSL)
+PY_PKGS=("fastapi>=0.120.1" "starlette>=0.49.1" uvicorn google-api-python-client google-auth-httplib2 google-auth-oauthlib typing_extensions pyOpenSSL pywebpush)
 # --ignore-installed: typing_extensions/pyOpenSSL do apt cài sẵn thì pip không gỡ được để nâng cấp
 python3 -m pip install --break-system-packages --ignore-installed -q "${PY_PKGS[@]}" 2>/dev/null \
   || python3 -m pip install --ignore-installed -q "${PY_PKGS[@]}"
@@ -48,10 +49,10 @@ if [ ! -x "${APP_DIR}/bin/rust-srec" ]; then
   chmod +x "${APP_DIR}/bin/rust-srec"
 fi
 
-for f in record_vps.py web_app.py review_store.py youtube_upload.py bandwidth.py; do
+for f in record_vps.py web_app.py review_store.py youtube_upload.py bandwidth.py push.py; do
   cp "${REPO_DIR}/vps/${f}" "${APP_DIR}/${f}"
 done
-cp "${REPO_DIR}/vps/static/index.html" "${APP_DIR}/static/index.html"
+cp -r "${REPO_DIR}/vps/static/." "${APP_DIR}/static/"
 if [ ! -f "${APP_DIR}/usernames.txt" ]; then
   cp "${REPO_DIR}/usernames.txt" "${APP_DIR}/usernames.txt"
 fi
@@ -77,6 +78,7 @@ Environment="YT_PRIVACY=${YT_PRIVACY}"
 Environment="MAX_VIDEOS_PER_DAY=${MAX_VIDEOS_PER_DAY}"
 Environment="MAX_GB_PER_DAY=${MAX_GB_PER_DAY}"
 Environment="BANDWIDTH_QUOTA_GB=${BANDWIDTH_QUOTA_GB}"
+Environment="VAPID_SUBJECT=${VAPID_SUBJECT}"
 ExecStart=/usr/bin/python3 -m uvicorn web_app:app --host 0.0.0.0 --port ${WEB_PORT}
 Restart=always
 RestartSec=10
