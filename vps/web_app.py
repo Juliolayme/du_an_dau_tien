@@ -25,6 +25,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -94,6 +95,9 @@ class Manager:
         self.max_gb = rs.env_limit("MAX_GB_PER_DAY", 35)
         self.hold = ""  # lý do đang ngừng bắt đầu phiên mới
         self._cap: int | None = None
+        self._cut: set[str] = set()  # đang bị cắt ngang để nhường VIP
+        self._hold_normal = False
+        self._last_preempt = 0.0
         self.sync_lock = threading.RLock()
         self.merge_lock = threading.Lock()
         self.job_queue: queue.Queue[tuple[Path, str, int | None]] = queue.Queue()
@@ -218,18 +222,43 @@ class Manager:
             return
         with self.sync_lock:
             hold = self.day_status()["hold"] if hold is None else hold
-            wanted = {}
-            for u in self._read_usernames_list():
-                m = self.meta.get(u.lower(), {})
-                wanted[u] = (m.get("enabled", True), m.get("priority", "HIGH"))
-            rv.sync_streamers(wanted, self.srec_port, hold=bool(hold),
-                              recording=rv.recording_names(self.raw_dir), delete_missing=True)
+            rv.sync_streamers(self._wanted(), self.srec_port, hold=bool(hold),
+                              recording=rv.recording_names(self.raw_dir), delete_missing=True,
+                              hold_normal=self._hold_normal, cut=self._cut)
             # Chỉ ghi nhận sau khi đồng bộ thành công, để lần lỗi sẽ được thử lại ở vòng sau
             was, self.hold = self.hold, hold
             if hold and not was:
                 self.log(f"⏸ Ngừng bắt đầu phiên ghi mới: {hold}")
             elif was and not hold:
                 self.log("▶ Tiếp tục ghi phiên mới.")
+
+    def _wanted(self) -> dict[str, tuple[bool, str]]:
+        out = {}
+        for u in self._read_usernames_list():
+            m = self.meta.get(u.lower(), {})
+            out[u] = (m.get("enabled", True), m.get("priority", "HIGH"))
+        return out
+
+    def _pick_cut(self, st: dict) -> set[str]:
+        """ID phải cắt ngang để giữ phiên live của VIP; rỗng nếu VIP không gặp vấn đề."""
+        wanted = {u.lower(): p for u, (enabled, p) in self._wanted().items() if enabled}
+        vips = {k for k, p in wanted.items() if p == "VIP"}
+        if not vips:
+            return set()
+        live = {s["name"].lower() for s in rv.streamers(self.srec_port) if s.get("state") == "LIVE"}
+        recording = rv.recording_names(self.raw_dir)
+        others = recording - vips
+        vip_on = vips & (live | recording)
+        if not vip_on or not others:
+            return set()
+        if st["disk_low"]:
+            return others  # dành toàn bộ chỗ trống còn lại cho VIP
+        # VIP đang live mà chưa ghi được do hết luồng: cắt 1 người mỗi phút, NORMAL trước
+        full = len(recording) >= st["cap"] + rs.HIGH_EXTRA_SLOTS
+        if (vips & live) - recording and full and time.time() - self._last_preempt > 60:
+            self._last_preempt = time.time()
+            return {min(others, key=lambda k: (wanted.get(k) != "NORMAL", k))}
+        return set()
 
     # ---------- Streamer CRUD ----------
     def list_streamers_view(self) -> list[dict]:
@@ -255,7 +284,7 @@ class Manager:
                 "srec_id": s.get("id"),
                 "nickname": self.nicks.get(k, ""),
                 "enabled": m.get("enabled", True),  # ý muốn người dùng, không phải trạng thái tạm ngừng do giới hạn
-                "priority": s.get("priority", m.get("priority", "HIGH")),
+                "priority": m.get("priority", "HIGH"),
                 "state": s.get("state", "OFFLINE" if not rv.healthy(self.srec_port) else "NOT_LIVE"),
                 "last_error": s.get("last_error") or "",
                 "note": m.get("note", ""),
@@ -263,7 +292,7 @@ class Manager:
                 "raw_mb": raw_mb,
                 "url": f"https://www.bigo.tv/{u}",
             })
-        out.sort(key=lambda x: (0 if x["state"] == "LIVE" else 1, 0 if x["enabled"] else 1, x["id"].lower()))
+        out.sort(key=lambda x: (x["priority"] != "VIP", 0 if x["state"] == "LIVE" else 1, 0 if x["enabled"] else 1, x["id"].lower()))
         return out
 
     def add_streamers(self, raw_text: str, priority: str = "HIGH", note: str = "") -> list[str]:
@@ -419,15 +448,21 @@ class Manager:
         videos, size = self.store.usage()
         n_open = sum(len(ss) for ss in self._sessions_by_user().values())
         gb = size / 1e9
+        free = shutil.disk_usage(self.work_dir).free / 1e9
+        min_free = float(self.settings["min_free_gb"])
+        vips = {u.lower() for u, (enabled, p) in self._wanted().items() if enabled and p == "VIP"}
         return {
             "videos": videos, "max_videos": self.max_videos, "open_sessions": n_open,
             "gb": round(gb, 1), "max_gb": self.max_gb,
             "hold": rs.hold_reason(
                 videos, n_open, gb, self.max_videos, self.max_gb,
-                shutil.disk_usage(self.work_dir).free / 1e9, float(self.settings["min_free_gb"])),
+                free, min_free),
+            "disk_low": free < min_free,
+            # Có VIP thì HIGH/NORMAL như nhau trong rust-srec, nên tự giữ 2 suất cuối ngày cho HIGH
+            "hold_normal": bool(vips) and 0 < self.max_videos <= videos + n_open + rs.HIGH_EXTRA_SLOTS,
             "cap": rs.concurrency_cap(
                 int(self.settings["max_concurrent"]), videos, n_open,
-                len(rv.recording_names(self.raw_dir)), self.max_videos),
+                len(rv.recording_names(self.raw_dir) - vips), self.max_videos, bool(vips)),
         }
 
     def apply_limits(self):
@@ -440,8 +475,17 @@ class Manager:
             if st["cap"] != self._cap:
                 rv.api("PATCH", "/config/global", self.srec_port, json={"max_concurrent_downloads": st["cap"]})
                 self._cap = st["cap"]
-            if st["hold"] or self.hold:
-                self.sync_all_streamers(st["hold"])
+            cut, was_cut = self._pick_cut(st), self._cut
+            changed = cut != was_cut or st["hold_normal"] != self._hold_normal
+            if cut - was_cut:
+                self.log(f"✂ Cắt phiên của {', '.join(sorted(cut - was_cut))} để giữ phiên live của VIP")
+            self._cut, self._hold_normal = cut, st["hold_normal"]
+            if st["hold"] or self.hold or cut or self._hold_normal or changed:
+                try:
+                    self.sync_all_streamers(st["hold"])
+                except Exception:
+                    self._cut, self._hold_normal = was_cut | cut, True  # buộc đồng bộ lại ở vòng sau
+                    raise
 
     def _limit_loop(self):
         while not self.stop_event.wait(15):
@@ -685,15 +729,18 @@ class LoginReq(BaseModel):
     password: str
 
 
+Priority = Literal["VIP", "HIGH", "NORMAL"]
+
+
 class AddStreamersReq(BaseModel):
     usernames: str
-    priority: str = "HIGH"
+    priority: Priority = "HIGH"
     note: str = ""
 
 
 class UpdateStreamerReq(BaseModel):
     enabled: bool | None = None
-    priority: str | None = None
+    priority: Priority | None = None
     note: str | None = None
 
 

@@ -70,16 +70,18 @@ def hold_reason(videos: int, open_sessions: int, gb: float, max_videos: int, max
     return ""
 
 
-def concurrency_cap(configured: int, videos: int, open_sessions: int, recording: int, max_videos: int) -> int:
+def concurrency_cap(configured: int, videos: int, open_sessions: int, recording: int, max_videos: int,
+                    has_vip: bool = False) -> int:
     """max_concurrent_downloads gửi cho rust-srec để không vượt số video còn lại trong ngày.
 
     Khi hết luồng, rust-srec cho HIGH vào trước, và HIGH luôn có thêm 2 luồng riêng ngoài số này.
-    Trừ sẵn 2 luồng đó nên các suất cuối trong ngày dành cho HIGH.
+    Trừ sẵn 2 luồng đó nên các suất cuối trong ngày dành cho HIGH. Khi có VIP, 2 luồng riêng chỉ
+    thuộc về VIP (xem record_vps.srec_priority) nên không trừ.
     """
     if max_videos <= 0:
         return max(1, configured)
     remaining = max(0, max_videos - videos - open_sessions)
-    return max(1, min(configured, recording + remaining - HIGH_EXTRA_SLOTS))
+    return max(1, min(configured, recording + remaining - (0 if has_vip else HIGH_EXTRA_SLOTS)))
 
 
 def suggest_metadata(nick: str, username: str, started: datetime.datetime, live_title: str = "") -> dict:

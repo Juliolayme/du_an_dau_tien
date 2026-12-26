@@ -114,3 +114,90 @@ def test_hold_disables_idle_streamers_but_not_recording_ones(monkeypatch):
     have[1]["enabled"] = False
     rv.sync_streamers(wanted, 1)
     assert calls == [("PUT", "/streamers/2", {"enabled": True, "priority": "HIGH"})]
+
+
+@pytest.fixture
+def vip(tmp_path, monkeypatch):
+    """Manager với 1 VIP, 1 HIGH, 1 NORMAL và rust-srec giả."""
+    for k, v in {"WORK_DIR": tmp_path / "data", "USERNAMES_FILE": tmp_path / "u.txt", "MAX_VIDEOS_PER_DAY": 0}.items():
+        monkeypatch.setenv(k, str(v))
+    import vps.web_app as web_app
+
+    m = web_app.Manager()
+    (tmp_path / "u.txt").write_text("v1\nh1\nn1\n")
+    m.meta = {k: {"enabled": True, "priority": p, "note": ""} for k, p in (("v1", "VIP"), ("n1", "NORMAL"))}
+    m.settings["min_free_gb"] = 0
+    srec = {k: {"id": k, "name": k, "enabled": True, "priority": "HIGH", "state": "LIVE"} for k in ("v1", "h1", "n1")}
+
+    def api(method, path, port, json=None, **_kw):
+        if path == "/templates":
+            return {"items": [{"id": "T", "name": web_app.rv.VIP_TEMPLATE}]}
+        if method == "PUT":
+            srec[path.rsplit("/", 1)[1]].update(json)
+
+    monkeypatch.setattr(web_app.rv, "healthy", lambda _p: True)
+    monkeypatch.setattr(web_app.rv, "streamers", lambda _p: list(srec.values()))
+    monkeypatch.setattr(web_app.rv, "api", api)
+
+    def record(*names):
+        for n in names:
+            (m.raw_dir / f"{n}-20260102-100000-x.flv").write_bytes(b"x")
+
+    return m, srec, record
+
+
+def enabled(srec):
+    return {k for k, s in srec.items() if s["enabled"]}
+
+
+def test_vip_ignores_daily_limit_and_owns_reserved_slots(vip):
+    m, srec, _ = vip
+    m.max_videos = 1
+    m.store.count_video()
+    m.apply_limits()
+    assert enabled(srec) == {"v1"}
+    m.sync_all_streamers()
+    assert srec["v1"]["priority"] == "HIGH" and srec["v1"]["template_id"] == "T"
+    assert srec["h1"]["priority"] == srec["n1"]["priority"] == "NORMAL"
+
+    m.max_videos = 0
+    m.update_streamer("v1", priority="HIGH")  # bỏ VIP: trả lại như cũ
+    assert srec["v1"]["template_id"] is None
+    assert (srec["h1"]["priority"], srec["n1"]["priority"]) == ("HIGH", "NORMAL")
+
+
+def test_low_disk_cuts_others_only_while_vip_is_live(vip):
+    m, srec, record = vip
+    record("h1", "n1")
+    m.settings["min_free_gb"] = 1e9
+    srec["v1"]["state"] = "NOT_LIVE"
+    m.apply_limits()
+    assert enabled(srec) == {"v1", "h1", "n1"}  # phiên đang ghi vẫn chạy hết
+    srec["v1"]["state"] = "LIVE"
+    m.apply_limits()
+    assert enabled(srec) == {"v1"}
+
+
+def test_full_slots_cut_one_normal_for_waiting_vip(vip):
+    m, srec, record = vip
+    record("h1", "n1", "x1")
+    m.settings["max_concurrent"] = 1  # tổng 3 luồng kể cả 2 luồng riêng, đã đầy
+    m.apply_limits()
+    assert enabled(srec) == {"v1", "h1"}
+    record("v1")
+    m.apply_limits()
+    assert enabled(srec) == {"v1", "h1", "n1"}  # VIP ghi được rồi thì trả chỗ lại
+
+
+def test_vip_live_but_unrecordable_does_not_cut_when_slots_free(vip):
+    m, srec, record = vip
+    record("h1", "n1")
+    m.apply_limits()
+    assert enabled(srec) == {"v1", "h1", "n1"}
+
+
+def test_last_daily_slots_go_to_high_when_vip_exists(vip):
+    m, srec, _ = vip
+    m.max_videos = 2
+    m.apply_limits()
+    assert enabled(srec) == {"v1", "h1"}

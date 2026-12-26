@@ -52,7 +52,17 @@ Cách tính giới hạn:
 - Ngày tính theo giờ `Asia/Ho_Chi_Minh`; 0:00 bộ đếm về 0 và tự ghi lại.
 - Phiên đang ghi hoặc chờ gộp được **giữ chỗ trước**: 15 video xong + 5 phiên đang ghi là đủ 20, không mở thêm phiên. Phiên đang ghi luôn được chạy hết, nên số GB có thể vượt mức một chút.
 - Khi suất trong ngày sắp hết, streamer `HIGH` được ghi trước. Phiên `NORMAL` đang ghi không bị cắt ngang.
+- Streamer **VIP** không bị các giới hạn trên chặn (xem bên dưới).
 - Ổ đĩa trống dưới mức `min_free_gb` (2 GB) cũng ngừng ghi phiên mới, vì video chờ duyệt nằm lại trên VPS. Nên duyệt hằng ngày.
+
+## Streamer VIP (luôn ghi)
+Ở tab **Streamers**, đổi cột **Ưu tiên** của ID sang **⭐ VIP**. Khi đó:
+- Vẫn ghi dù đã đủ 20 video, 35 GB hay ổ đĩa sắp đầy (video VIP vẫn được tính vào tổng trong ngày).
+- Luôn có 2 luồng ghi trống chỉ dành cho VIP, nên chỉ nên đặt **tối đa 2 VIP**.
+- Dò live mỗi 15 giây thay vì 60 giây.
+- Khi VIP đang live mà ổ đĩa dưới mức `min_free_gb`, hoặc VIP chưa ghi được vì hết luồng, phiên của người khác bị **cắt ngang**. Phần đã ghi của họ vẫn được gộp thành video.
+
+Không phần mềm nào bảo đảm 100%: vẫn mất vài giây đầu trước khi dò thấy live, và không ghi được khi VPS mất mạng, ổ đĩa đầy hẳn, Bigo lỗi hoặc phòng đặt mật khẩu. Công cụ không tự xoá video chờ duyệt để lấy chỗ, nên hãy duyệt hằng ngày.
 
 ## Đăng YouTube
 Làm một lần. Bước 1–4 làm trên máy cá nhân.

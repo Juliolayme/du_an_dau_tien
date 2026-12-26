@@ -473,25 +473,59 @@ def recording_names(raw_dir: Path, within_sec: int = 120) -> set[str]:
     return out
 
 
+VIP_TEMPLATE = "bigo-vps-vip"
+VIP_CHECK_MS = 15000  # người thường: 60 giây
+
+
+def vip_template_id(port: int) -> str:
+    """Template rust-srec giúp dò live của VIP nhanh hơn (tạo nếu chưa có)."""
+    for t in api("GET", "/templates", port, params={"limit": 100})["items"]:
+        if t["name"] == VIP_TEMPLATE:
+            return t["id"]
+    return api("POST", "/templates", port, json={"name": VIP_TEMPLATE, "streamer_check_delay_ms": VIP_CHECK_MS})["id"]
+
+
+def srec_priority(prio: str, has_vip: bool) -> str:
+    """rust-srec luôn chừa 2 luồng riêng cho HIGH. Có VIP thì chỉ VIP là HIGH, để 2 luồng đó luôn trống chờ VIP."""
+    if prio == "VIP":
+        return "HIGH"
+    return "NORMAL" if has_vip else prio
+
+
 def sync_streamers(wanted: dict[str, tuple[bool, str]], port: int, hold: bool = False,
-                   recording: set[str] = frozenset(), delete_missing: bool = False):
+                   recording: set[str] = frozenset(), delete_missing: bool = False,
+                   hold_normal: bool = False, cut: set[str] = frozenset()):
     """Đồng bộ {ID: (bật, ưu tiên)} sang rust-srec.
 
     hold: tắt các ID chưa ghi để không có phiên mới; ID trong `recording` để nguyên vì tắt là cắt ngang phiên.
+    hold_normal: như hold nhưng chỉ với NORMAL. cut: ID bị cắt ngang để nhường chỗ cho VIP.
+    VIP không bao giờ bị tắt bởi giới hạn.
     """
     want = {u.lower(): (u, *v) for u, v in wanted.items()}
     have = {s["name"].lower(): s for s in streamers(port)}
-    for k, (u, enabled, prio) in sorted(want.items()):
+    has_vip = any(e and p == "VIP" for _, e, p in want.values())
+    vip_tpl = None
+    if has_vip:
+        try:
+            vip_tpl = vip_template_id(port)
+        except (requests.RequestException, KeyError, TypeError) as e:
+            print(f"[sync] ⚠ không tạo được template VIP, dò live theo nhịp thường: {e!r}", flush=True)
+    for k, (u, enabled, level) in sorted(want.items()):
         s = have.get(k)
-        if hold and not (s and s["enabled"] and k in recording):
+        vip, prio = level == "VIP", srec_priority(level, has_vip)
+        held = hold or (hold_normal and level == "NORMAL")
+        if not vip and (k in cut or (held and not (s and s["enabled"] and k in recording))):
             enabled = False
+        body = {"enabled": enabled, "priority": prio}
+        if vip and vip_tpl and (not s or s.get("template_id") != vip_tpl):
+            body["template_id"] = vip_tpl
+        elif not vip and s and s.get("template_id"):  # hết VIP; công cụ này chỉ gán template VIP
+            body["template_id"] = None
         if s:
-            if s["enabled"] != enabled or s.get("priority") != prio:
-                api("PUT", f"/streamers/{s['id']}", port, json={"enabled": enabled, "priority": prio})
+            if s["enabled"] != enabled or s.get("priority") != prio or "template_id" in body:
+                api("PUT", f"/streamers/{s['id']}", port, json=body)
         else:
-            api("POST", "/streamers", port, json={
-                "name": u, "url": f"https://www.bigo.tv/{u}", "enabled": enabled, "priority": prio
-            })
+            api("POST", "/streamers", port, json={"name": u, "url": f"https://www.bigo.tv/{u}", **body})
             print(f"[sync] + thêm {u}", flush=True)
     for k, s in have.items():
         if k in want:

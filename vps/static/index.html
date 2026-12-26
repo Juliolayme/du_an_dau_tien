@@ -81,7 +81,7 @@
       <div style="font-weight:700;margin-bottom:8px">+ Thêm nhanh ID Bigo (mỗi dòng hoặc cách nhau dấu phẩy)</div>
       <textarea id="addIds" placeholder="Ví dụ:&#10;tho_pali2&#10;1148833092&#10;https://www.bigo.tv/Mina100720"></textarea>
       <div class="row" style="margin-top:8px">
-        <select id="addPrio"><option value="HIGH">Ưu tiên: HIGH</option><option value="NORMAL">Ưu tiên: NORMAL</option></select>
+        <select id="addPrio"><option value="VIP">Ưu tiên: VIP (luôn ghi)</option><option value="HIGH" selected>Ưu tiên: HIGH</option><option value="NORMAL">Ưu tiên: NORMAL</option></select>
         <input id="addNote" placeholder="Ghi chú / tag (vd: dance, hát...)" style="flex:1;min-width:160px">
         <button class="btn" onclick="addStreamers()">Thêm & Bắt đầu ghi</button>
       </div>
@@ -250,7 +250,7 @@ function renderStreamers(){
       <td><b><a href="${esc(s.url)}" target="_blank">${esc(s.id)}</a></b><div style="color:var(--muted);font-size:12px">${esc(s.nickname)}</div></td>
       <td><span class="badge ${s.state==='LIVE'?'b-live':(s.last_error?'b-err':'b-off')}">${esc(s.state)}</span>${s.last_error?`<div style="color:#fca5a5;font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(s.last_error)}</div>`:''}</td>
       <td>${s.raw_files} file · ${s.raw_mb} MB</td>
-      <td><select onchange="updStreamer('${esc(s.id)}',{priority:this.value})"><option ${s.priority==='HIGH'?'selected':''}>HIGH</option><option ${s.priority==='NORMAL'?'selected':''}>NORMAL</option></select></td>
+      <td><select onchange="updStreamer('${esc(s.id)}',{priority:this.value})"><option value="VIP" ${s.priority==='VIP'?'selected':''}>⭐ VIP</option><option ${s.priority==='HIGH'?'selected':''}>HIGH</option><option ${s.priority==='NORMAL'?'selected':''}>NORMAL</option></select></td>
       <td><input value="${esc(s.note)}" style="width:130px;padding:4px 7px" onchange="updStreamer('${esc(s.id)}',{note:this.value})"></td>
       <td class="row">
         <button class="btn sm ${s.enabled?'ok':'sec'}" onclick="updStreamer('${esc(s.id)}',{enabled:${!s.enabled}})">${s.enabled?'Đang bật':'Đang tắt'}</button>
