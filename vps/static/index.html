@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bigo Live VPS Dashboard</title>
+<style>
+  :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--txt:#f1f5f9;--muted:#94a3b8;--pri:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt);font-size:14px}
+  a{color:var(--pri);text-decoration:none}
+  .wrap{max-width:1180px;margin:0 auto;padding:14px}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+  .top h1{margin:0;font-size:19px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+  .tab{padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--txt);cursor:pointer;font-weight:600}
+  .tab.active{background:var(--pri);color:#0f172a;border-color:var(--pri)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+  .stat-k{color:var(--muted);font-size:12px}
+  .stat-v{font-size:20px;font-weight:700;margin-top:4px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  input,select,textarea{background:#0b1220;color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:8px 10px;font:inherit}
+  textarea{width:100%;min-height:72px;resize:vertical}
+  .btn{padding:8px 12px;border-radius:7px;border:none;background:var(--pri);color:#0f172a;font-weight:700;cursor:pointer}
+  .btn.sec{background:#334155;color:var(--txt)}
+  .btn.err{background:var(--err);color:#fff}
+  .btn.ok{background:var(--ok);color:#052e16}
+  .btn.sm{padding:5px 9px;font-size:12px}
+  table{width:100%;border-collapse:collapse}
+  th,td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left}
+  th{color:var(--muted);font-size:12px;font-weight:600}
+  .badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:700}
+  .b-live{background:#14532d;color:#4ade80}
+  .b-off{background:#1e293b;color:var(--muted);border:1px solid var(--line)}
+  .b-err{background:#7f1d1d;color:#fca5a5}
+  .logs{background:#020617;border:1px solid var(--line);border-radius:8px;padding:10px;height:420px;overflow:auto;font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap}
+  .hide{display:none!important}
+  .login-box{max-width:340px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}
+  .warn-bar{background:#451a03;border:1px solid var(--warn);color:#fde68a;padding:8px 12px;border-radius:8px;margin-bottom:12px;font-size:12px}
+  .tbl-wrap{overflow-x:auto}
+  label.fld{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);min-width:160px}
+</style>
+</head>
+<body>
+
+<div id="loginView" class="login-box hide">
+  <h2 style="margin:0 0 12px">🔐 Bigo VPS Dashboard</h2>
+  <form id="loginForm" class="row" style="flex-direction:column;align-items:stretch">
+    <input id="pwInput" type="password" placeholder="Nhập mật khẩu quản trị" required>
+    <button class="btn" type="submit">Đăng nhập</button>
+    <div id="loginErr" style="color:var(--err);font-size:12px"></div>
+  </form>
+</div>
+
+<div id="appView" class="wrap hide">
+  <div class="top">
+    <h1>🎥 Bigo Live VPS Dashboard</h1>
+    <div class="row">
+      <span id="srvTime" style="color:var(--muted);font-size:12px"></span>
+      <button class="btn sec sm" onclick="mergeNow()">Gộp ngay</button>
+      <button class="btn sec sm" onclick="restartSrec()">Restart rust-srec</button>
+      <button class="btn err sm" onclick="logout()">Đăng xuất</button>
+    </div>
+  </div>
+  <div id="defaultPwWarn" class="warn-bar hide">⚠ Đang dùng mật khẩu mặc định <b>admin123</b>. Hãy đặt biến môi trường <code>ADMIN_PASSWORD</code> trong systemd service để bảo mật VPS.</div>
+
+  <div class="grid" id="statsGrid"></div>
+
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('streamers',this)">👥 Streamers</button>
+    <button class="tab" onclick="showTab('onedrive',this)">☁ OneDrive</button>
+    <button class="tab" onclick="showTab('settings',this)">✂ Cấu hình</button>
+    <button class="tab" onclick="showTab('logs',this)">📜 Nhật ký</button>
+  </div>
+
+  <!-- TAB: STREAMERS -->
+  <div id="tab-streamers">
+    <div class="card" style="margin-bottom:12px">
+      <div style="font-weight:700;margin-bottom:8px">+ Thêm nhanh ID Bigo (mỗi dòng hoặc cách nhau dấu phẩy)</div>
+      <textarea id="addIds" placeholder="Ví dụ:&#10;tho_pali2&#10;1148833092&#10;https://www.bigo.tv/Mina100720"></textarea>
+      <div class="row" style="margin-top:8px">
+        <select id="addPrio"><option value="HIGH">Ưu tiên: HIGH</option><option value="NORMAL">Ưu tiên: NORMAL</option></select>
+        <input id="addNote" placeholder="Ghi chú / tag (vd: dance, hát...)" style="flex:1;min-width:160px">
+        <button class="btn" onclick="addStreamers()">Thêm & Bắt đầu ghi</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom:10px;justify-content:space-between">
+        <div class="row">
+          <input id="searchBox" placeholder="Tìm ID / nickname / tag..." oninput="renderStreamers()">
+          <select id="filterState" onchange="renderStreamers()">
+            <option value="all">Tất cả</option>
+            <option value="live">Chỉ đang LIVE</option>
+            <option value="off">Đang tắt</option>
+          </select>
+        </div>
+        <button class="btn sec sm" onclick="refreshAll()">↻ Làm mới</button>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>ID / Nickname</th><th>Trạng thái</th><th>Đang ghi (.flv)</th><th>Ưu tiên</th><th>Ghi chú</th><th>Thao tác</th></tr></thead>
+          <tbody id="streamerBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: ONEDRIVE -->
+  <div id="tab-onedrive" class="hide">
+    <div class="card">
+      <div class="row" style="margin-bottom:12px">
+        <select id="odDay" onchange="loadOdFiles()"></select>
+        <select id="odSub" onchange="loadOdFiles()">
+          <option value="">Video dài (.mp4)</option>
+          <option value="shorts">Clip ngắn 9:16 (shorts/)</option>
+        </select>
+        <button class="btn sec sm" onclick="loadOdDays()">↻ Tải lại OneDrive</button>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Tên file</th><th>Dung lượng</th><th>Thao tác</th></tr></thead>
+          <tbody id="odBody"><tr><td colspan="3" style="color:var(--muted)">Chọn ngày để xem file trên OneDrive...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: SETTINGS -->
+  <div id="tab-settings" class="hide">
+    <div class="card">
+      <div class="row" style="gap:14px;align-items:flex-end">
+        <label class="fld">Tự cắt clip ngắn 9:16
+          <select id="s_auto_cut_shorts"><option value="true">Bật</option><option value="false">Tắt</option></select>
+        </label>
+        <label class="fld">Chế độ đẩy OneDrive
+          <select id="s_shorts_only"><option value="false">Video dài + Shorts</option><option value="true">Chỉ Shorts (xóa dài)</option></select>
+        </label>
+        <label class="fld">Độ dài mỗi clip (giây)<input id="s_clip_sec" type="number" min="10" max="180"></label>
+        <label class="fld">Số clip tối đa / video<input id="s_max_clips" type="number" min="1" max="10"></label>
+        <label class="fld">Video tối thiểu để cắt (phút)<input id="s_min_video_min" type="number" step="0.5" min="0.5"></label>
+        <label class="fld">Ưu tiên Dance (0 - 1)<input id="s_dance_weight" type="number" step="0.1" min="0" max="1"></label>
+        <label class="fld">Phút im lặng để gộp<input id="s_session_end_min" type="number" min="1" max="30"></label>
+        <label class="fld">Luồng ghi tối đa<input id="s_max_concurrent" type="number" min="1" max="60"></label>
+        <label class="fld" style="min-width:240px">Đích rclone (OneDrive)<input id="s_remote" type="text"></label>
+      </div>
+      <div style="margin-top:14px">
+        <button class="btn ok" onclick="saveSettings()">💾 Lưu cấu hình</button>
+        <span id="setMsg" style="margin-left:10px;color:var(--ok);font-size:12px"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: LOGS -->
+  <div id="tab-logs" class="hide">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <b>Nhật ký hệ thống realtime</b>
+        <button class="btn sec sm" onclick="loadLogs()">↻ Tải log</button>
+      </div>
+      <div id="logBox" class="logs"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let STREAMERS = [];
+async function api(url, opts={}) {
+  const r = await fetch(url, {headers:{'Content-Type':'application/json'}, ...opts});
+  if (r.status === 401) { showLogin(); throw new Error('401'); }
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+function showLogin(){ document.getElementById('loginView').classList.remove('hide'); document.getElementById('appView').classList.add('hide'); }
+function showApp(){ document.getElementById('loginView').classList.add('hide'); document.getElementById('appView').classList.remove('hide'); }
+
+document.getElementById('loginForm').onsubmit = async (e) => {
+  e.preventDefault();
+  document.getElementById('loginErr').textContent = '';
+  try {
+    await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:document.getElementById('pwInput').value})})
+      .then(r => { if(!r.ok) throw new Error('Sai mật khẩu'); });
+    initApp();
+  } catch(err){ document.getElementById('loginErr').textContent = err.message; }
+};
+async function logout(){ await fetch('/api/logout',{method:'POST'}); showLogin(); }
+
+function showTab(name, el){
+  ['streamers','onedrive','settings','logs'].forEach(t => document.getElementById('tab-'+t).classList.toggle('hide', t!==name));
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+  if (name === 'onedrive') loadOdDays();
+  if (name === 'settings') loadSettings();
+  if (name === 'logs') loadLogs();
+}
+
+function esc(s){ return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function loadStatus(){
+  const s = await api('/api/status');
+  document.getElementById('srvTime').textContent = s.server_time + ' (VN)';
+  const od = s.onedrive && s.onedrive.total_gb ? `${s.onedrive.free_gb} / ${s.onedrive.total_gb} GB` : 'Chưa kết nối';
+  document.getElementById('statsGrid').innerHTML = `
+    <div class="card"><div class="stat-k">Đang LIVE / Bật</div><div class="stat-v" style="color:var(--ok)">${s.live_count} <span style="font-size:14px;color:var(--muted)">/ ${s.enabled_count} (${s.total_streamers})</span></div></div>
+    <div class="card"><div class="stat-k">rust-srec</div><div class="stat-v" style="color:${s.srec_healthy?'var(--ok)':'var(--err)'}">${s.srec_healthy?'Đang chạy':'Đã tắt'}</div></div>
+    <div class="card"><div class="stat-k">RAM VPS / CPU</div><div class="stat-v">${s.ram_used_gb}/${s.ram_total_gb} GB <span style="font-size:13px;color:var(--muted)">(${s.cpu_load})</span></div></div>
+    <div class="card"><div class="stat-k">Trống ổ VPS</div><div class="stat-v">${s.disk_free_gb} GB</div></div>
+    <div class="card"><div class="stat-k">OneDrive trống</div><div class="stat-v" style="font-size:16px">${od}</div></div>
+    <div class="card"><div class="stat-k">Đoạn .flv / Chờ xử lý</div><div class="stat-v">${s.raw_flv_count} <span style="font-size:14px;color:var(--muted)">/ ${s.queue_size}</span></div></div>
+  `;
+}
+
+async function loadStreamers(){
+  const d = await api('/api/streamers');
+  STREAMERS = d.items || [];
+  renderStreamers();
+}
+
+function renderStreamers(){
+  const q = document.getElementById('searchBox').value.trim().toLowerCase();
+  const flt = document.getElementById('filterState').value;
+  const rows = STREAMERS.filter(s => {
+    if (flt === 'live' && s.state !== 'LIVE') return false;
+    if (flt === 'off' && s.enabled) return false;
+    if (q && !(s.id.toLowerCase().includes(q) || (s.nickname||'').toLowerCase().includes(q) || (s.note||'').toLowerCase().includes(q))) return false;
+    return true;
+  });
+  document.getElementById('streamerBody').innerHTML = rows.map(s => `
+    <tr>
+      <td><b><a href="${esc(s.url)}" target="_blank">${esc(s.id)}</a></b><div style="color:var(--muted);font-size:12px">${esc(s.nickname)}</div></td>
+      <td><span class="badge ${s.state==='LIVE'?'b-live':(s.last_error?'b-err':'b-off')}">${esc(s.state)}</span>${s.last_error?`<div style="color:#fca5a5;font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(s.last_error)}</div>`:''}</td>
+      <td>${s.raw_files} file · ${s.raw_mb} MB</td>
+      <td><select onchange="updStreamer('${esc(s.id)}',{priority:this.value})"><option ${s.priority==='HIGH'?'selected':''}>HIGH</option><option ${s.priority==='NORMAL'?'selected':''}>NORMAL</option></select></td>
+      <td><input value="${esc(s.note)}" style="width:130px;padding:4px 7px" onchange="updStreamer('${esc(s.id)}',{note:this.value})"></td>
+      <td class="row">
+        <button class="btn sm ${s.enabled?'ok':'sec'}" onclick="updStreamer('${esc(s.id)}',{enabled:${!s.enabled}})">${s.enabled?'Đang bật':'Đang tắt'}</button>
+        <button class="btn err sm" onclick="delStreamer('${esc(s.id)}')">Xóa</button>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" style="color:var(--muted)">Chưa có streamer nào.</td></tr>';
+}
+
+async function addStreamers(){
+  const txt = document.getElementById('addIds').value;
+  if (!txt.trim()) return;
+  const res = await api('/api/streamers', {method:'POST', body:JSON.stringify({
+    usernames: txt, priority: document.getElementById('addPrio').value, note: document.getElementById('addNote').value
+  })});
+  document.getElementById('addIds').value = '';
+  alert(`Đã thêm ${res.count} ID mới.`);
+  refreshAll();
+}
+async function updStreamer(id, patch){ await api('/api/streamers/'+encodeURIComponent(id), {method:'PATCH', body:JSON.stringify(patch)}); loadStreamers(); }
+async function delStreamer(id){ if(!confirm('Xóa streamer '+id+'?')) return; await api('/api/streamers/'+encodeURIComponent(id), {method:'DELETE'}); refreshAll(); }
+async function restartSrec(){ await api('/api/srec/restart', {method:'POST'}); setTimeout(refreshAll, 1500); }
+async function mergeNow(){ const r = await api('/api/merge-now', {method:'POST'}); alert(`Đã gộp ${r.merged} phiên live.`); refreshAll(); }
+
+async function loadSettings(){
+  const s = await api('/api/settings');
+  document.getElementById('s_auto_cut_shorts').value = String(!!s.auto_cut_shorts);
+  document.getElementById('s_shorts_only').value = String(!!s.shorts_only);
+  ['clip_sec','max_clips','min_video_min','dance_weight','session_end_min','max_concurrent','remote'].forEach(k => {
+    document.getElementById('s_'+k).value = s[k];
+  });
+}
+async function saveSettings(){
+  const body = {
+    auto_cut_shorts: document.getElementById('s_auto_cut_shorts').value === 'true',
+    shorts_only: document.getElementById('s_shorts_only').value === 'true',
+    clip_sec: Number(document.getElementById('s_clip_sec').value),
+    max_clips: Number(document.getElementById('s_max_clips').value),
+    min_video_min: Number(document.getElementById('s_min_video_min').value),
+    dance_weight: Number(document.getElementById('s_dance_weight').value),
+    session_end_min: Number(document.getElementById('s_session_end_min').value),
+    max_concurrent: Number(document.getElementById('s_max_concurrent').value),
+    remote: document.getElementById('s_remote').value.trim(),
+  };
+  await api('/api/settings', {method:'PUT', body:JSON.stringify(body)});
+  document.getElementById('setMsg').textContent = '✓ Đã lưu!';
+  setTimeout(()=>document.getElementById('setMsg').textContent='', 2500);
+}
+
+async function loadOdDays(){
+  const d = await api('/api/onedrive/days');
+  const sel = document.getElementById('odDay');
+  sel.innerHTML = (d.days||[]).map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('') || '<option value="">(Trống)</option>';
+  if (d.days && d.days.length) loadOdFiles();
+}
+async function loadOdFiles(){
+  const day = document.getElementById('odDay').value;
+  const sub = document.getElementById('odSub').value;
+  if (!day) return;
+  const d = await api(`/api/onedrive/files?day=${encodeURIComponent(day)}&subdir=${encodeURIComponent(sub)}`);
+  document.getElementById('odBody').innerHTML = (d.files||[]).map(f => `
+    <tr>
+      <td>${esc(f.name)}</td>
+      <td>${f.size_mb} MB</td>
+      <td class="row">
+        <a class="btn sm" href="/api/onedrive/download?day=${encodeURIComponent(day)}&subdir=${encodeURIComponent(sub)}&name=${encodeURIComponent(f.name)}">Tải về</a>
+        <button class="btn err sm" onclick="delOd('${esc(day)}','${esc(sub)}','${esc(f.name)}')">Xóa</button>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="3" style="color:var(--muted)">Không có file nào trong thư mục này.</td></tr>';
+}
+async function delOd(day, sub, name){
+  if (!confirm('Xóa file '+name+' trên OneDrive?')) return;
+  await api(`/api/onedrive/file?day=${encodeURIComponent(day)}&subdir=${encodeURIComponent(sub)}&name=${encodeURIComponent(name)}`, {method:'DELETE'});
+  loadOdFiles();
+}
+
+async function loadLogs(){
+  const d = await api('/api/logs');
+  const box = document.getElementById('logBox');
+  box.textContent = (d.lines||[]).join('\n');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function refreshAll(){
+  try { await Promise.all([loadStatus(), loadStreamers()]); } catch(_) {}
+}
+
+async function initApp(){
+  const me = await fetch('/api/me').then(r=>r.json());
+  if (!me.authenticated) { showLogin(); return; }
+  showApp();
+  document.getElementById('defaultPwWarn').classList.toggle('hide', !me.default_pw);
+  refreshAll();
+  setInterval(() => {
+    refreshAll();
+    if (!document.getElementById('tab-logs').classList.contains('hide')) loadLogs();
+  }, 5000);
+}
+initApp();
+</script>
+</body>
+</html>
