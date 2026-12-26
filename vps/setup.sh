@@ -10,6 +10,7 @@ ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin123}"
 MAX_VIDEOS_PER_DAY="${MAX_VIDEOS_PER_DAY:-20}"
 MAX_GB_PER_DAY="${MAX_GB_PER_DAY:-35}"
 YT_PRIVACY="${YT_PRIVACY:-public}"
+BANDWIDTH_QUOTA_GB="${BANDWIDTH_QUOTA_GB:-1536}"  # gói Lightsail 12$ ở Sydney, tính cả vào + ra
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "=== 1. Tạo 2 GB Swap (nếu chưa có) để VPS 2 GB RAM không bị OOM khi encode ==="
@@ -28,8 +29,10 @@ echo "=== 2. Cài ffmpeg, python3, fastapi/uvicorn, thư viện Google và rclon
 apt-get update -qq
 apt-get install -y -qq ffmpeg curl python3 python3-pip python3-requests ca-certificates
 # starlette >= 0.49.1: FileResponse hỗ trợ HTTP Range và đã vá lỗi DoS qua header Range (CVE-2025-62727)
-PY_PKGS=("fastapi>=0.120.1" "starlette>=0.49.1" uvicorn google-api-python-client google-auth-httplib2 google-auth-oauthlib)
-python3 -m pip install --break-system-packages -q "${PY_PKGS[@]}" 2>/dev/null || python3 -m pip install -q "${PY_PKGS[@]}"
+PY_PKGS=("fastapi>=0.120.1" "starlette>=0.49.1" uvicorn google-api-python-client google-auth-httplib2 google-auth-oauthlib typing_extensions pyOpenSSL)
+# --ignore-installed: typing_extensions/pyOpenSSL do apt cài sẵn thì pip không gỡ được để nâng cấp
+python3 -m pip install --break-system-packages --ignore-installed -q "${PY_PKGS[@]}" 2>/dev/null \
+  || python3 -m pip install --ignore-installed -q "${PY_PKGS[@]}"
 if ! command -v rclone >/dev/null 2>&1; then
   curl -sSL https://rclone.org/install.sh | bash
 fi
@@ -45,7 +48,7 @@ if [ ! -x "${APP_DIR}/bin/rust-srec" ]; then
   chmod +x "${APP_DIR}/bin/rust-srec"
 fi
 
-for f in record_vps.py web_app.py review_store.py youtube_upload.py; do
+for f in record_vps.py web_app.py review_store.py youtube_upload.py bandwidth.py; do
   cp "${REPO_DIR}/vps/${f}" "${APP_DIR}/${f}"
 done
 cp "${REPO_DIR}/vps/static/index.html" "${APP_DIR}/static/index.html"
@@ -73,6 +76,7 @@ Environment="YT_SECRETS_DIR=${APP_DIR}/secrets"
 Environment="YT_PRIVACY=${YT_PRIVACY}"
 Environment="MAX_VIDEOS_PER_DAY=${MAX_VIDEOS_PER_DAY}"
 Environment="MAX_GB_PER_DAY=${MAX_GB_PER_DAY}"
+Environment="BANDWIDTH_QUOTA_GB=${BANDWIDTH_QUOTA_GB}"
 ExecStart=/usr/bin/python3 -m uvicorn web_app:app --host 0.0.0.0 --port ${WEB_PORT}
 Restart=always
 RestartSec=10
@@ -93,5 +97,6 @@ echo "     (PowerShell: scp C:\\Users\\ADMIN\\AppData\\Roaming\\rclone\\rclone.c
 echo "  2. Kiểm tra OneDrive: rclone --config ${APP_DIR}/rclone.conf about onedrive:"
 echo "  3. YouTube: chép client_secret.json + token.json vào ${APP_DIR}/secrets/ (cách tạo: vps/README.md)"
 echo "  4. Bật chạy 24/7:    systemctl restart bigo-recorder"
-echo "  5. Mở Web Quản Lý:   http://<IP_VPS>:${WEB_PORT}  (mật khẩu: ${ADMIN_PASSWORD})"
+echo "  5. Mở Web Quản Lý qua HTTPS (đăng nhập không chạy trên http://<IP>), hoặc qua SSH tunnel:"
+echo "     ssh -L ${WEB_PORT}:localhost:${WEB_PORT} <user>@<IP_VPS>  rồi mở http://localhost:${WEB_PORT}  (mật khẩu: ${ADMIN_PASSWORD})"
 echo "  6. Xem log trực tiếp: journalctl -u bigo-recorder -f"

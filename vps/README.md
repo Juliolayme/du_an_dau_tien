@@ -28,7 +28,14 @@ sudo ufw allow 8080/tcp 2>/dev/null || true
 sudo systemctl restart bigo-recorder
 ```
 
-Mở trình duyệt truy cập: **`http://<IP_VPS>:8080`** và đăng nhập bằng mật khẩu bạn đã đặt ở `ADMIN_PASSWORD`.
+Cookie đăng nhập có cờ `Secure`, nên **không đăng nhập được qua `http://<IP_VPS>:8080`**. Dùng một trong hai cách:
+- **HTTPS:** đặt dashboard sau reverse proxy có chứng chỉ (Caddy, Nginx, Cloudflare Tunnel...).
+- **SSH tunnel** (không cần tên miền), chạy trên máy cá nhân rồi mở `http://localhost:8080` bằng Chrome hoặc Firefox:
+  ```bash
+  ssh -L 8080:localhost:8080 ubuntu@<IP_VPS>
+  ```
+
+Đăng nhập bằng mật khẩu bạn đã đặt ở `ADMIN_PASSWORD`.
 
 ## Cập nhật từ bản cũ
 Kéo code mới, chạy lại `setup.sh` rồi khởi động lại dịch vụ. **Phải truyền lại `ADMIN_PASSWORD`** và các biến khác bạn đang dùng, vì `setup.sh` ghi lại file service:
@@ -46,6 +53,7 @@ Truyền khi chạy `setup.sh`, ví dụ `sudo ADMIN_PASSWORD="..." MAX_GB_PER_D
 |---|---|---|
 | `MAX_VIDEOS_PER_DAY` | `20` | Số video full (MP4 đã ghép) mỗi ngày. `0` = không giới hạn |
 | `MAX_GB_PER_DAY` | `35` | Tổng dung lượng tải về mỗi ngày (GB). `0` = không giới hạn |
+| `BANDWIDTH_QUOTA_GB` | `1536` | Hạn mức băng thông tháng, tính cả vào + ra (gói Lightsail 12$ ở Sydney). `0` = không so hạn mức |
 | `YT_PRIVACY` | `public` | `public`, `unlisted` hoặc `private` |
 
 Cách tính giới hạn:
@@ -63,6 +71,13 @@ Cách tính giới hạn:
 - Khi VIP đang live mà ổ đĩa dưới mức `min_free_gb`, hoặc VIP chưa ghi được vì hết luồng, phiên của người khác bị **cắt ngang**. Phần đã ghi của họ vẫn được gộp thành video.
 
 Không phần mềm nào bảo đảm 100%: vẫn mất vài giây đầu trước khi dò thấy live, và không ghi được khi VPS mất mạng, ổ đĩa đầy hẳn, Bigo lỗi hoặc phòng đặt mật khẩu. Công cụ không tự xoá video chờ duyệt để lấy chỗ, nên hãy duyệt hằng ngày.
+
+## Băng thông
+Thẻ **Băng thông** đọc bộ đếm của card mạng mặc định (`/sys/class/net/<interface>/statistics`), nên là số của **cả máy**, gồm cả proxy Squid chạy chung.
+- Ngày và tháng tính theo giờ Việt Nam, 1 GB = 10^9 byte. Hóa đơn của AWS có thể lệch một chút vì cách tính riêng.
+- Số được lưu vào `data/bandwidth.json` mỗi 5 phút và khi dừng dịch vụ; reboot thì cộng dồn tiếp (mất điện đột ngột có thể thiếu tối đa 5 phút cuối).
+- Chỉ đếm từ lúc cài bản này. Phần đã dùng trước đó trong tháng không có trong số liệu, hãy xem thêm ở trang Lightsail.
+- Dự báo cuối tháng = đã dùng + tốc độ trung bình từ đầu tháng (hoặc từ lúc bắt đầu đo) × thời gian còn lại.
 
 ## Đăng YouTube
 Làm một lần. Bước 1–4 làm trên máy cá nhân.
@@ -96,4 +111,3 @@ Không cần khởi động lại dịch vụ. Không đưa 2 file này lên Git
 - **Hết quota:** video được đánh dấu "Chờ quota" và tự đăng lại sau khi quota đặt lại lúc 0:00 giờ Thái Bình Dương (14h–15h giờ Việt Nam).
 - **Lỗi mạng:** tự thử lại và nối tiếp phần đã tải, kể cả khi dịch vụ khởi động lại. Quá 10 lần liên tiếp thì chuyển sang "Lỗi", bấm **Thử lại** trên web.
 - Video được khai báo là *không dành cho trẻ em*.
-- Dashboard chạy HTTP không mã hoá. Nên đặt sau HTTPS hoặc VPN nếu truy cập qua Internet.

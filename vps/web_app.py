@@ -34,6 +34,7 @@ from pydantic import BaseModel
 
 # Tái sử dụng hàm xử lý media/highlight/rust-srec từ record_vps.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bandwidth as bw  # noqa: E402
 import record_vps as rv  # noqa: E402
 import review_store as rs  # noqa: E402
 import youtube_upload as yt  # noqa: E402
@@ -93,6 +94,9 @@ class Manager:
         self.store = rs.ReviewStore(self.work_dir)
         self.max_videos = int(rs.env_limit("MAX_VIDEOS_PER_DAY", 20))
         self.max_gb = rs.env_limit("MAX_GB_PER_DAY", 35)
+        self.bandwidth = bw.BandwidthMeter(
+            self.work_dir / "bandwidth.json", rs.env_limit("BANDWIDTH_QUOTA_GB", 1536))
+        self._bw_thread: threading.Thread | None = None
         self.hold = ""  # lý do đang ngừng bắt đầu phiên mới
         self._cap: int | None = None
         self._cut: set[str] = set()  # đang bị cắt ngang để nhường VIP
@@ -163,6 +167,8 @@ class Manager:
         for v in self.store.recover():
             self.job_queue.put((self.store.path(v), v["day"], v["id"]))
         threading.Thread(target=self._upload_loop, daemon=True).start()
+        self._bw_thread = threading.Thread(target=self.bandwidth.run, args=(self.stop_event, self.log), daemon=True)
+        self._bw_thread.start()
         self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._worker_thread.start()
         if not self.no_srec:
@@ -173,6 +179,8 @@ class Manager:
 
     def stop(self):
         self.stop_event.set()
+        if self._bw_thread:
+            self._bw_thread.join(timeout=5)  # kịp ghi số băng thông cuối xuống đĩa
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -773,13 +781,13 @@ def index():
 def login(req: LoginReq, response: Response):
     if not hmac.compare_digest(req.password, ADMIN_PASSWORD):
         raise HTTPException(401, "Sai mật khẩu")
-    response.set_cookie(COOKIE_NAME, _make_token(), httponly=True, samesite="lax", max_age=86400 * 14)
+    response.set_cookie(COOKIE_NAME, _make_token(), httponly=True, secure=True, samesite="lax", max_age=86400 * 14)
     return {"ok": True}
 
 
 @app.post("/api/logout")
 def logout(response: Response):
-    response.delete_cookie(COOKIE_NAME)
+    response.delete_cookie(COOKIE_NAME, httponly=True, secure=True, samesite="lax")
     return {"ok": True}
 
 
@@ -793,6 +801,11 @@ def me(request: Request):
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 def get_status():
     return mgr.system_stats()
+
+
+@app.get("/api/bandwidth", dependencies=[Depends(require_auth)])
+def api_bandwidth():
+    return mgr.bandwidth.summary()
 
 
 @app.post("/api/srec/restart", dependencies=[Depends(require_auth)])

@@ -22,16 +22,20 @@ def test_web_dashboard_auth_crud_and_settings(tmp_path, monkeypatch):
 
     importlib.reload(web_app)
 
-    with TestClient(web_app.app) as client:
+    with TestClient(web_app.app, base_url="https://testserver") as client:  # cookie Secure cần HTTPS
         # Chưa đăng nhập -> bị chặn 401
         assert client.get("/api/status").status_code == 401
         assert client.get("/api/me").json()["authenticated"] is False
+        assert client.get("/api/bandwidth").status_code == 401
 
         # Sai mật khẩu -> 401
         assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
 
         # Đúng mật khẩu -> 200
-        assert client.post("/api/login", json={"password": "secret123"}).status_code == 200
+        r = client.post("/api/login", json={"password": "secret123"})
+        assert r.status_code == 200 and "secure" in r.headers["set-cookie"].lower()
+        r = client.get("/api/bandwidth")
+        assert r.status_code == 200 and r.json()["quota_gb"] == 1536 and len(r.json()["days"]) == 30
         assert client.get("/api/me").json()["authenticated"] is True
 
         # Trang chủ HTML tải được

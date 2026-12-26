@@ -38,6 +38,13 @@
   .hide{display:none!important}
   .login-box{max-width:340px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}
   .warn-bar{background:#451a03;border:1px solid var(--warn);color:#fde68a;padding:8px 12px;border-radius:8px;margin-bottom:12px;font-size:12px}
+  .bw-kpi{display:flex;gap:26px;flex-wrap:wrap;margin:10px 0}
+  .bw-bar{height:10px;border-radius:5px;background:#0b1220;overflow:hidden}
+  .bw-bar>div{height:100%;border-radius:5px}
+  .bw-key{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+  .bw-band{fill:transparent;outline:none}
+  .bw-band:hover,.bw-band:focus{fill:rgba(148,163,184,.14)}
+  .bw-tip{position:absolute;top:0;pointer-events:none;background:#0b1220;border:1px solid var(--line);border-radius:7px;padding:7px 10px;font-size:12px;white-space:nowrap}
   .tbl-wrap{overflow-x:auto}
   label.fld{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);min-width:160px}
 </style>
@@ -66,6 +73,7 @@
   <div id="defaultPwWarn" class="warn-bar hide">⚠ Đang dùng mật khẩu mặc định <b>admin123</b>. Hãy đặt biến môi trường <code>ADMIN_PASSWORD</code> trong systemd service để bảo mật VPS.</div>
 
   <div class="grid" id="statsGrid"></div>
+  <div class="card" id="bwCard" style="margin-bottom:14px"></div>
 
   <div class="tabs">
     <button class="tab active" onclick="showTab('streamers',this)">👥 Streamers</button>
@@ -182,6 +190,7 @@
 
 <script>
 let STREAMERS = [];
+let TIMER = null;
 async function api(url, opts={}) {
   const r = await fetch(url, {headers:{'Content-Type':'application/json'}, ...opts});
   if (r.status === 401) { showLogin(); throw new Error('401'); }
@@ -197,7 +206,8 @@ document.getElementById('loginForm').onsubmit = async (e) => {
   try {
     await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:document.getElementById('pwInput').value})})
       .then(r => { if(!r.ok) throw new Error('Sai mật khẩu'); });
-    initApp();
+    if (!await initApp()) throw new Error(location.protocol === 'https:' ? 'Trình duyệt không lưu cookie đăng nhập'
+      : 'Đúng mật khẩu, nhưng cookie đăng nhập chỉ chạy qua HTTPS. Hãy mở bằng https:// hoặc SSH tunnel (http://localhost).');
   } catch(err){ document.getElementById('loginErr').textContent = err.message; }
 };
 async function logout(){ await fetch('/api/logout',{method:'POST'}); showLogin(); }
@@ -229,6 +239,79 @@ async function loadStatus(){
     <div class="card"><div class="stat-k">Đoạn .flv / Chờ xử lý</div><div class="stat-v">${s.raw_flv_count} <span style="font-size:14px;color:var(--muted)">/ ${s.queue_size}</span></div></div>
   `;
 }
+
+// ---------- Băng thông ----------
+const BW_IN = '#3987e5', BW_OUT = '#d95926';
+const fmtGB = x => x == null ? '–' : x.toLocaleString('vi-VN', {maximumFractionDigits: x < 10 ? 2 : 1}) + ' GB';
+const dayLabel = d => d.slice(8) + '/' + d.slice(5, 7);
+let BW_DAYS = [];
+
+async function loadBandwidth(){
+  const b = await api('/api/bandwidth'), card = document.getElementById('bwCard');
+  if (!b.interface) { card.innerHTML = '<b>📶 Băng thông</b> <span style="color:var(--muted)">Không đọc được card mạng mặc định.</span>'; return; }
+  BW_DAYS = b.days;
+  const p = b.percent, color = p >= 90 ? 'var(--err)' : p >= 70 ? 'var(--warn)' : 'var(--ok)';
+  const state = p >= 90 ? '⛔ Sắp hết hạn mức' : p >= 70 ? '⚠ Đã dùng nhiều' : '✓ Bình thường';
+  const kpi = (name, v) => `<div><div class="stat-k">${name}</div><div class="stat-v">${fmtGB(v.total_gb)}</div>
+    <div style="color:var(--muted);font-size:12px">Vào ${fmtGB(v.in_gb)} · Ra ${fmtGB(v.out_gb)}</div></div>`;
+  const over = b.forecast_percent > 100;
+  const open = card.querySelector('details')?.open ? 'open' : '';
+  card.innerHTML = `
+    <div class="row" style="justify-content:space-between"><b>📶 Băng thông</b>
+      <span style="color:var(--muted);font-size:12px">Cả máy (${esc(b.interface)}), gồm cả proxy Squid · đo từ ${fmtTime(b.since)}</span></div>
+    <div class="bw-kpi">${kpi('Hôm nay', b.today)}${kpi('Tháng này', b.month)}
+      <div><div class="stat-k">Dự báo cuối tháng</div><div class="stat-v">${b.forecast_gb == null ? 'Chưa đủ dữ liệu' : fmtGB(b.forecast_gb)}</div>
+        <div style="color:var(--muted);font-size:12px">${over ? '⚠ Vượt hạn mức: ' : ''}${b.forecast_percent == null ? 'theo tốc độ trung bình' : b.forecast_percent.toLocaleString('vi-VN') + '% hạn mức'}</div></div></div>
+    ${p == null ? '' : `<div class="bw-bar" role="progressbar" aria-label="Băng thông tháng này" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, p)}"><div style="width:${Math.min(100, p)}%;background:${color}"></div></div>
+    <div class="row" style="justify-content:space-between;font-size:12px;color:var(--muted);margin-top:4px"><span>${state}</span><span>${p.toLocaleString('vi-VN')}% của ${fmtGB(b.quota_gb)} (vào + ra)</span></div>`}
+    <div class="row" style="justify-content:space-between;margin-top:14px;font-size:12px"><span>30 ngày gần nhất (GB/ngày)</span>
+      <span><i class="bw-key" style="background:${BW_IN}"></i>Vào &nbsp; <i class="bw-key" style="background:${BW_OUT}"></i>Ra</span></div>
+    <div id="bwChart" style="position:relative"></div>
+    <details ${open} style="font-size:12px;margin-top:6px"><summary style="cursor:pointer;color:var(--muted)">Xem dạng bảng</summary>
+      <div class="tbl-wrap"><table><thead><tr><th>Ngày</th><th>Vào</th><th>Ra</th><th>Tổng</th></tr></thead><tbody>
+      ${[...b.days].reverse().map(d => `<tr><td>${dayLabel(d.day)}</td><td>${fmtGB(d.in_gb)}</td><td>${fmtGB(d.out_gb)}</td><td>${fmtGB(d.total_gb)}</td></tr>`).join('')}
+      </tbody></table></div></details>`;
+  drawBw();
+}
+
+function drawBw(){
+  const el = document.getElementById('bwChart');
+  if (!el || !el.clientWidth) return;
+  const W = el.clientWidth, H = 170, L = 44, T = 10, B = 22, plotH = H - T - B;
+  const max = Math.max(0, ...BW_DAYS.map(d => d.total_gb || 0)) || 1;
+  const pow = 10 ** Math.floor(Math.log10(max / 3)), step = [1, 2, 5, 10].map(m => m * pow).find(s => s * 3 >= max);
+  const top = step * Math.ceil(max / step - 1e-9), y = v => T + plotH * (1 - v / top);
+  const band = (W - L) / BW_DAYS.length, bw = Math.min(24, Math.max(3, band * 0.65));
+  const every = Math.ceil(44 / band);
+  let g = '';
+  for (let i = 0; i * step <= top * 1.001; i++) g += `<line x1="${L}" x2="${W}" y1="${y(i*step)}" y2="${y(i*step)}" stroke="#334155"/>
+    <text x="${L-6}" y="${y(i*step)+4}" text-anchor="end">${(i*step).toLocaleString('vi-VN', {maximumFractionDigits: 3})}</text>`;
+  // Cột bo góc phía trên, đáy vuông
+  const rect = (x, y0, h, c, round) => { const r = round ? Math.min(4, bw / 2, h) : 0;
+    return h <= 0 ? '' : `<path fill="${c}" d="M${x} ${y0+h}V${y0+r}Q${x} ${y0} ${x+r} ${y0}H${x+bw-r}Q${x+bw} ${y0} ${x+bw} ${y0+r}V${y0+h}Z"/>`; };
+  BW_DAYS.forEach((d, i) => {
+    const x = L + band * i + (band - bw) / 2, hi = plotH * (d.in_gb || 0) / top, ho = plotH * (d.out_gb || 0) / top;
+    const gap = hi > 0 && ho > 3 ? 2 : 0;
+    g += rect(x, T + plotH - hi, hi, BW_IN, ho <= 0) + rect(x, T + plotH - hi - ho, ho - gap, BW_OUT, true);
+    if ((BW_DAYS.length - 1 - i) % every === 0) g += `<text x="${Math.min(x + bw/2, W - 16)}" y="${H-6}" text-anchor="middle">${dayLabel(d.day)}</text>`;
+    g += `<rect class="bw-band" tabindex="0" data-i="${i}" x="${L + band*i}" y="${T}" width="${band}" height="${plotH}" aria-label="${dayLabel(d.day)}: vào ${fmtGB(d.in_gb)}, ra ${fmtGB(d.out_gb)}"/>`;
+  });
+  el.innerHTML = `<svg width="${W}" height="${H}" role="group" aria-label="Băng thông 30 ngày gần nhất" style="display:block;font-size:11px" fill="#94a3b8">${g}</svg><div class="bw-tip hide"></div>`;
+  const tip = el.querySelector('.bw-tip');
+  const show = e => {
+    const i = e.target.dataset?.i;
+    if (i === undefined) return tip.classList.add('hide');
+    const d = BW_DAYS[i];
+    tip.innerHTML = `<b>${dayLabel(d.day)}</b><br>` + (d.total_gb == null ? 'Chưa đo' :
+      `<i class="bw-key" style="background:${BW_OUT}"></i>Ra ${fmtGB(d.out_gb)}<br><i class="bw-key" style="background:${BW_IN}"></i>Vào ${fmtGB(d.in_gb)}<br>Tổng ${fmtGB(d.total_gb)}`);
+    tip.classList.remove('hide');
+    const x = L + band * i, w = tip.offsetWidth;
+    tip.style.left = Math.max(0, x + band + w + 6 > W ? x - w - 6 : x + band + 6) + 'px';
+  };
+  el.onpointerover = show; el.onfocusin = show;
+  el.onpointerleave = el.onfocusout = () => tip.classList.add('hide');
+}
+window.addEventListener('resize', drawBw);
 
 async function loadStreamers(){
   const d = await api('/api/streamers');
@@ -415,14 +498,18 @@ async function refreshAll(){
 
 async function initApp(){
   const me = await fetch('/api/me').then(r=>r.json());
-  if (!me.authenticated) { showLogin(); return; }
+  if (!me.authenticated) { showLogin(); return false; }
   showApp();
   document.getElementById('defaultPwWarn').classList.toggle('hide', !me.default_pw);
   refreshAll();
-  setInterval(() => {
+  loadBandwidth().catch(()=>{});
+  if (TIMER) return true;  // đăng nhập lại không tạo thêm vòng lặp
+  setInterval(() => loadBandwidth().catch(()=>{}), 60000);
+  TIMER = setInterval(() => {
     refreshAll();
     if (!document.getElementById('tab-logs').classList.contains('hide')) loadLogs();
   }, 5000);
+  return true;
 }
 initApp();
 </script>
