@@ -66,3 +66,51 @@ def test_web_dashboard_auth_crud_and_settings(tmp_path, monkeypatch):
         assert r.json()["clip_sec"] == 60
         assert r.json()["dance_weight"] == 0.8
         assert r.json()["shorts_only"] is True
+
+        # Video duyệt: mọi endpoint mới đều cần đăng nhập, xem trước hỗ trợ Range
+        monkeypatch.setenv("YT_SECRETS_DIR", str(tmp_path / "secrets"))
+        f = web_app.mgr.store.review_dir / "v.mp4"
+        f.write_bytes(bytes(range(100)))
+        import datetime
+        vid = web_app.mgr.store.add_video(f, "u1", "Nick", "2026-01-02", datetime.datetime.now(web_app.VN), 60)
+        web_app.mgr.store.finish_clips(vid)
+        assert client.get("/api/status").json()["today"]["videos"] == 1
+        item = client.get("/api/review").json()["items"][0]
+        assert item["status"] == "pending" and "upload_uri" not in item
+        r = client.get(f"/api/review/{vid}/video", headers={"Range": "bytes=10-19"})
+        assert r.status_code == 206 and r.content == bytes(range(10, 20))
+        body = {"title": "T", "description": "", "tags": []}
+        assert client.post(f"/api/review/{vid}/approve", json=body).status_code == 409  # chưa có secrets
+        assert client.post("/api/review/999/reject").status_code == 404
+
+        client.post("/api/logout")
+        for method, path in [("GET", "/api/review"), ("GET", f"/api/review/{vid}/video"),
+                             ("POST", f"/api/review/{vid}/approve"), ("POST", f"/api/review/{vid}/reject")]:
+            assert client.request(method, path, json=body).status_code == 401
+        assert f.exists()
+
+        client.post("/api/login", json={"password": "secret123"})
+        assert client.post(f"/api/review/{vid}/reject").json()["status"] == "rejected"
+        assert not f.exists()
+        assert client.post(f"/api/review/{vid}/reject").status_code == 409
+
+
+def test_hold_disables_idle_streamers_but_not_recording_ones(monkeypatch):
+    import vps.web_app as web_app
+
+    rv, calls = web_app.rv, []
+    have = [
+        {"id": "1", "name": "Rec", "enabled": True, "priority": "HIGH"},
+        {"id": "2", "name": "Idle", "enabled": True, "priority": "HIGH"},
+    ]
+    monkeypatch.setattr(rv, "streamers", lambda _port: have)
+    monkeypatch.setattr(rv, "api", lambda method, path, port, **kw: calls.append((method, path, kw.get("json"))))
+    wanted = {"Rec": (True, "HIGH"), "Idle": (True, "HIGH")}
+    rv.sync_streamers(wanted, 1, hold=True, recording={"rec"})
+    assert calls == [("PUT", "/streamers/2", {"enabled": False, "priority": "HIGH"})]
+
+    # Hết ngày: bật lại
+    calls.clear()
+    have[1]["enabled"] = False
+    rv.sync_streamers(wanted, 1)
+    assert calls == [("PUT", "/streamers/2", {"enabled": True, "priority": "HIGH"})]

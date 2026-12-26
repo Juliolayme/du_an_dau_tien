@@ -3,8 +3,10 @@
 Bộ công cụ siêu nhẹ (~40–150 MB RAM, không dùng PyTorch/Playwright), chạy nền 24/7 bằng `systemd` kèm **Web Dashboard quản lý trực tiếp trên điện thoại & máy tính**:
 - **Tổng quan realtime:** số phòng đang `LIVE`, RAM/CPU/ổ đĩa VPS, dung lượng trống OneDrive 1 TB, nút Restart `rust-srec` & Gộp ngay.
 - **Quản lý Streamer trực tiếp:** dán thêm 1 hoặc nhiều ID cùng lúc, bật/tắt ghi, đổi ưu tiên (`HIGH`/`NORMAL`), gắn ghi chú/tag, xóa ID.
-- **Cấu hình trực tiếp trên web:** bật/tắt tự cắt clip ngắn **9:16 (`720x1280` nền mờ blur)** bắt khúc **dance + âm thanh sôi nổi**, chỉnh thời lượng clip, số clip tối đa, chế độ đẩy cả video dài hay chỉ shorts lên OneDrive.
-- **Duyệt kho OneDrive:** xem file video dài và `shorts/` theo từng ngày, tải về hoặc xóa trực tiếp.
+- **Cấu hình trực tiếp trên web:** bật/tắt tự cắt clip ngắn **9:16 (`720x1280` nền mờ blur)** bắt khúc **dance + âm thanh sôi nổi**, chỉnh thời lượng clip, số clip tối đa, video full vào hàng chờ duyệt hay xóa đi chỉ giữ shorts.
+- **Duyệt video & đăng YouTube:** xem trước video full, sửa tiêu đề/mô tả/tags rồi bấm **Duyệt & đăng YouTube** hoặc **Từ chối**.
+- **Giới hạn mỗi ngày:** mặc định 20 video và 35 GB, tính theo giờ Việt Nam.
+- **Duyệt kho OneDrive:** xem file `shorts/` (và video dài đã đẩy trước đây) theo từng ngày, tải về hoặc xóa trực tiếp.
 - **Nhật ký realtime & đăng nhập bảo mật** bằng mật khẩu (`ADMIN_PASSWORD`).
 
 ## Cài đặt nhanh (Ubuntu / Debian)
@@ -23,7 +25,65 @@ Bật dịch vụ 24/7 và mở cổng web (nếu VPS có bật UFW):
 ```bash
 rclone --config /opt/bigo-vps/rclone.conf about onedrive:
 sudo ufw allow 8080/tcp 2>/dev/null || true
-sudo systemctl start bigo-recorder
+sudo systemctl restart bigo-recorder
 ```
 
 Mở trình duyệt truy cập: **`http://<IP_VPS>:8080`** và đăng nhập bằng mật khẩu bạn đã đặt ở `ADMIN_PASSWORD`.
+
+## Cập nhật từ bản cũ
+Kéo code mới, chạy lại `setup.sh` rồi khởi động lại dịch vụ. **Phải truyền lại `ADMIN_PASSWORD`** và các biến khác bạn đang dùng, vì `setup.sh` ghi lại file service:
+```bash
+sudo ADMIN_PASSWORD="mat_khau_cua_ban" bash vps/setup.sh
+```
+```bash
+sudo systemctl restart bigo-recorder
+```
+
+## Biến môi trường
+Truyền khi chạy `setup.sh`, ví dụ `sudo ADMIN_PASSWORD="..." MAX_GB_PER_DAY=50 bash vps/setup.sh`.
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `MAX_VIDEOS_PER_DAY` | `20` | Số video full (MP4 đã ghép) mỗi ngày. `0` = không giới hạn |
+| `MAX_GB_PER_DAY` | `35` | Tổng dung lượng tải về mỗi ngày (GB). `0` = không giới hạn |
+| `YT_PRIVACY` | `public` | `public`, `unlisted` hoặc `private` |
+
+Cách tính giới hạn:
+- Ngày tính theo giờ `Asia/Ho_Chi_Minh`; 0:00 bộ đếm về 0 và tự ghi lại.
+- Phiên đang ghi hoặc chờ gộp được **giữ chỗ trước**: 15 video xong + 5 phiên đang ghi là đủ 20, không mở thêm phiên. Phiên đang ghi luôn được chạy hết, nên số GB có thể vượt mức một chút.
+- Khi suất trong ngày sắp hết, streamer `HIGH` được ghi trước. Phiên `NORMAL` đang ghi không bị cắt ngang.
+- Ổ đĩa trống dưới mức `min_free_gb` (2 GB) cũng ngừng ghi phiên mới, vì video chờ duyệt nằm lại trên VPS. Nên duyệt hằng ngày.
+
+## Đăng YouTube
+Làm một lần. Bước 1–4 làm trên máy cá nhân.
+
+1. **Tạo project:** vào [Google Cloud Console](https://console.cloud.google.com/) → chọn project → **New Project**.
+2. **Bật API:** **APIs & Services → Library** → tìm **YouTube Data API v3** → **Enable**.
+3. **Tạo OAuth client:**
+   - Mở **Google Auth Platform** (OAuth consent screen), chọn loại **External**, điền tên app và email. Thêm tài khoản Google giữ kênh YouTube vào **Test users**.
+   - Vào **Audience → Publish app** để chuyển sang **In production**. Nếu để ở trạng thái **Testing**, refresh token hết hạn sau 7 ngày. Khi đăng nhập ở bước 4, Google có thể cảnh báo app chưa xác minh; bấm **Advanced** để đi tiếp với app của chính bạn.
+   - **Clients → Create client** → loại **Desktop app** → tải file JSON về, đổi tên thành `client_secret.json`.
+4. **Lấy token** (trình duyệt sẽ mở ra, chọn đúng kênh cần đăng):
+   ```bash
+   pip install google-auth-oauthlib
+   ```
+   ```bash
+   python vps/youtube_auth.py --client-secret client_secret.json --out token.json
+   ```
+5. **Chép 2 file lên VPS:**
+   ```bash
+   scp client_secret.json token.json root@<IP_VPS>:/opt/bigo-vps/secrets/
+   ```
+   ```bash
+   ssh root@<IP_VPS> "chmod 600 /opt/bigo-vps/secrets/*"
+   ```
+
+Không cần khởi động lại dịch vụ. Không đưa 2 file này lên GitHub (đã có trong `.gitignore`).
+
+**Lưu ý quan trọng**
+- **Video có thể bị khoá riêng tư:** YouTube giới hạn video đăng từ project API chưa qua kiểm duyệt (tạo sau 28/7/2020) ở chế độ **private**, dù `YT_PRIVACY=public`. Muốn đăng công khai cần gửi [đơn audit](https://support.google.com/youtube/contact/yt_api_form). Hãy đăng thử 1 video trước: file trên VPS bị xoá ngay sau khi đăng thành công.
+- **Video dài hơn 15 phút** cần kênh đã [xác minh số điện thoại](https://www.youtube.com/verify).
+- **Hết quota:** video được đánh dấu "Chờ quota" và tự đăng lại sau khi quota đặt lại lúc 0:00 giờ Thái Bình Dương (14h–15h giờ Việt Nam).
+- **Lỗi mạng:** tự thử lại và nối tiếp phần đã tải, kể cả khi dịch vụ khởi động lại. Quá 10 lần liên tiếp thì chuyển sang "Lỗi", bấm **Thử lại** trên web.
+- Video được khai báo là *không dành cho trẻ em*.
+- Dashboard chạy HTTP không mã hoá. Nên đặt sau HTTPS hoặc VPN nếu truy cập qua Internet.

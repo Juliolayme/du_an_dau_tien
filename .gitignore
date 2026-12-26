@@ -27,6 +27,9 @@ picks.csv
 *.env
 *cookie*
 cookies.txt
+secrets/
+client_secret*.json
+token.json
 
 # Python
 __pycache__/

@@ -1,11 +1,12 @@
-"""Ghi hình Bigo Live 24/7 siêu nhẹ cho VPS Linux (2 GB RAM) -> Gộp MP4 -> Cắt clip 9:16 (dance + sôi nổi) -> Đẩy OneDrive 1 TB (rclone).
+"""Ghi hình Bigo Live 24/7 siêu nhẹ cho VPS Linux (2 GB RAM) -> Gộp MP4 (vào hàng chờ duyệt) -> Cắt clip 9:16 (dance + sôi nổi) -> Đẩy clip lên OneDrive 1 TB (rclone).
 
 Đặc điểm tối ưu cho VPS 2 GB RAM:
 - Không dùng PyTorch / Playwright (~150-300 MB RAM tổng cộng).
 - Tự nạp lại `usernames.txt` mỗi khi file thay đổi (thêm/bớt ID không cần khởi động lại dịch vụ).
 - Tự khởi động lại `rust-srec` nếu bị dừng đột ngột.
 - Gộp phiên đã kết thúc thành `<nickname> - <tiêu đề> - <ngày giờ VN>.mp4`.
-- Luồng nền song song: cắt clip ngắn 9:16 (720x1280 nền mờ blur, bắt khúc dance + âm thanh sôi nổi) và dùng `rclone move` đẩy thẳng lên `onedrive:bigo_records/<YYYY-MM-DD>/` rồi xóa bản cục bộ để không đầy ổ đĩa VPS.
+- Luồng nền song song: cắt clip ngắn 9:16 (720x1280 nền mờ blur, bắt khúc dance + âm thanh sôi nổi) và dùng `rclone move` đẩy clip lên `onedrive:bigo_records/<YYYY-MM-DD>/shorts/`.
+- Video full giữ lại ở `review/` chờ duyệt trên Web Dashboard; giới hạn mỗi ngày theo MAX_VIDEOS_PER_DAY / MAX_GB_PER_DAY.
 """
 import argparse
 import array
@@ -19,6 +20,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -26,6 +28,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import review_store as rs  # noqa: E402
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
 SEG = re.compile(r"(.+?)-(\d{8}-\d{6})-(.*)\.flv$", re.S)
@@ -201,7 +206,12 @@ class VPSPipeline:
 
         self.nick_file = self.work_dir / "nicknames.json"
         self.nicks = json.loads(self.nick_file.read_text(encoding="utf-8")) if self.nick_file.exists() else {}
-        self.job_queue: queue.Queue[tuple[Path, str]] = queue.Queue()
+        self.store = rs.ReviewStore(self.work_dir)
+        self.max_videos = int(rs.env_limit("MAX_VIDEOS_PER_DAY", 20))
+        self.max_gb = rs.env_limit("MAX_GB_PER_DAY", 35)
+        self.job_queue: queue.Queue[tuple[Path, str, int | None]] = queue.Queue()
+        for v in self.store.recover():
+            self.job_queue.put((self.store.path(v), v["day"], v["id"]))
         self.worker = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker.start()
 
@@ -229,10 +239,11 @@ class VPSPipeline:
     def out_name(self, u: str, title: str, st: datetime.datetime) -> tuple[Path, str]:
         day = st.astimezone(VN).strftime("%Y-%m-%d")
         base = f"{self.nickname(u)} - {clean_name(title)} - {st.astimezone(VN):%d-%m-%Y %Hh%M}"
-        out = self.merged_dir / f"{base}.mp4"
+        out_dir = self.merged_dir if self.args.shorts_only else self.store.review_dir
+        out = out_dir / f"{base}.mp4"
         i = 2
         while out.exists():
-            out = self.merged_dir / f"{base} ({i}).mp4"
+            out = out_dir / f"{base} ({i}).mp4"
             i += 1
         return out, day
 
@@ -248,10 +259,14 @@ class VPSPipeline:
         for u, items in segs.items():
             ss, end = [], None
             for st, f, title in sorted(items):
+                try:
+                    mtime = os.path.getmtime(f)
+                except FileNotFoundError:  # luồng khác vừa gộp xong và xoá
+                    continue
                 if end is None or st.timestamp() - end > self.args.gap_sec:
                     ss.append([])
                 ss[-1].append((st, f, title))
-                end = max(end or 0, os.path.getmtime(f))
+                end = max(end or 0, mtime)
             res[u] = ss
         return res
 
@@ -332,7 +347,7 @@ class VPSPipeline:
 
     def _worker_loop(self):
         while True:
-            mp4_path, day = self.job_queue.get()
+            mp4_path, day, vid = self.job_queue.get()
             try:
                 if not self.args.no_shorts and mp4_path.exists():
                     _, dur, has_audio = media_info(str(mp4_path))
@@ -355,18 +370,27 @@ class VPSPipeline:
                                 self.upload_file(short_out, day, subdir="shorts")
                             else:
                                 print(f"    ✗ lỗi cắt clip {idx}: {err}", flush=True)
-                if mp4_path.exists():
-                    if self.args.shorts_only:
-                        mp4_path.unlink(missing_ok=True)
-                    else:
-                        self.upload_file(mp4_path, day, subdir="")
+                if vid is None:  # chế độ chỉ giữ clip ngắn
+                    mp4_path.unlink(missing_ok=True)
             except Exception as e:
                 print(f"    ⚠ lỗi luồng nền ({mp4_path.name}): {e!r}", flush=True)
             finally:
+                if vid is not None:
+                    self.store.finish_clips(vid)
                 self.job_queue.task_done()
+
+    def hold_reason(self) -> tuple[str, int]:
+        """(lý do ngừng bắt đầu phiên mới hoặc '', số luồng ghi tối đa hiện tại)."""
+        self.store.track_downloads(self.raw_dir)
+        videos, size = self.store.usage()
+        n_open = sum(len(ss) for ss in self.sessions_by_user().values())
+        cap = rs.concurrency_cap(self.args.max_concurrent, videos, n_open, len(recording_names(self.raw_dir)), self.max_videos)
+        free = shutil.disk_usage(self.work_dir).free / 1e9
+        return rs.hold_reason(videos, n_open, size / 1e9, self.max_videos, self.max_gb, free, self.args.min_free_gb), cap
 
     def merge_ready(self, final: bool = False):
         now = time.time()
+        self.store.track_downloads(self.raw_dir)
         for u, ss in sorted(self.sessions_by_user().items()):
             for s in ss:
                 if not final and now - max(os.path.getmtime(f) for _, f, _ in s) < self.args.session_end_min * 60:
@@ -386,17 +410,24 @@ class VPSPipeline:
                         shutil.move(f, str(failed / os.path.basename(f)))
                 if not part:
                     continue
-                out, day = self.out_name(u, next((t for *_, t in s if t.strip()), ""), s[0][0])
+                live_title = next((t for *_, t in s if t.strip()), "")
+                out, day = self.out_name(u, live_title, s[0][0])
                 t0 = time.time()
                 how, err = self.merge_file(part, out)
                 if how:
-                    mins = sum(d for _, d, _, _ in part) / 60
+                    secs = sum(d for _, d, _, _ in part)
+                    mins = secs / 60
+                    vid = None
+                    if self.args.shorts_only:
+                        self.store.count_video()
+                    else:
+                        vid = self.store.add_video(out, u, self.nickname(u), day, s[0][0], secs, live_title)
                     print(f"  ✓ {out.name} ({len(part)} đoạn, {how}, {mins:.1f}p, {time.time() - t0:.0f}s)", flush=True)
                     for f, *_ in part:
                         for x in (f, f[:-4] + ".jpg"):
                             if os.path.exists(x):
                                 os.remove(x)
-                    self.job_queue.put((out, day))
+                    self.job_queue.put((out, day, vid))
                 else:
                     print(f"  ✗ gộp lỗi {u}: {err}", flush=True)
                     failed = self.raw_dir / "failed"
@@ -429,21 +460,49 @@ def streamers(port: int) -> list[dict]:
             return items
 
 
-def sync_streamers(ids: list[str], port: int):
-    wanted = {u.lower(): u for u in ids}
+def recording_names(raw_dir: Path, within_sec: int = 120) -> set[str]:
+    """ID (chữ thường) có file .flv vừa được ghi thêm, tức là phiên đang ghi."""
+    out, now = set(), time.time()
+    for f in Path(raw_dir).glob("*.flv"):
+        m = SEG.match(f.name)
+        try:
+            if m and now - f.stat().st_mtime < within_sec:
+                out.add(m.group(1).lower())
+        except FileNotFoundError:
+            pass
+    return out
+
+
+def sync_streamers(wanted: dict[str, tuple[bool, str]], port: int, hold: bool = False,
+                   recording: set[str] = frozenset(), delete_missing: bool = False):
+    """Đồng bộ {ID: (bật, ưu tiên)} sang rust-srec.
+
+    hold: tắt các ID chưa ghi để không có phiên mới; ID trong `recording` để nguyên vì tắt là cắt ngang phiên.
+    """
+    want = {u.lower(): (u, *v) for u, v in wanted.items()}
     have = {s["name"].lower(): s for s in streamers(port)}
-    for k, u in sorted(wanted.items()):
-        if k in have:
-            s = have[k]
-            if not s["enabled"] or s.get("priority") != "HIGH":
-                api("PUT", f"/streamers/{s['id']}", port, json={"enabled": True, "priority": "HIGH"})
+    for k, (u, enabled, prio) in sorted(want.items()):
+        s = have.get(k)
+        if hold and not (s and s["enabled"] and k in recording):
+            enabled = False
+        if s:
+            if s["enabled"] != enabled or s.get("priority") != prio:
+                api("PUT", f"/streamers/{s['id']}", port, json={"enabled": enabled, "priority": prio})
         else:
             api("POST", "/streamers", port, json={
-                "name": u, "url": f"https://www.bigo.tv/{u}", "enabled": True, "priority": "HIGH"
+                "name": u, "url": f"https://www.bigo.tv/{u}", "enabled": enabled, "priority": prio
             })
             print(f"[sync] + thêm {u}", flush=True)
     for k, s in have.items():
-        if k not in wanted and s["enabled"]:
+        if k in want:
+            continue
+        if delete_missing:
+            try:
+                api("DELETE", f"/streamers/{s['id']}", port)
+                continue
+            except requests.RequestException:
+                pass
+        if s["enabled"]:
             api("PUT", f"/streamers/{s['id']}", port, json={"enabled": False})
             print(f"[sync] - tắt {s['name']}", flush=True)
 
@@ -488,7 +547,7 @@ def main():
     ap.add_argument("--check-every", type=int, default=180)
     ap.add_argument("--min-free-gb", type=float, default=2.0)
     ap.add_argument("--no-shorts", action="store_true", help="Tắt cắt clip ngắn 9:16")
-    ap.add_argument("--shorts-only", action="store_true", help="Chỉ đẩy clip ngắn shorts/, xóa video dài sau khi cắt")
+    ap.add_argument("--shorts-only", action="store_true", help="Chỉ giữ clip ngắn shorts/, xóa video dài sau khi cắt (không vào hàng chờ duyệt)")
     ap.add_argument("--clip-sec", type=int, default=45)
     ap.add_argument("--max-clips", type=int, default=3)
     ap.add_argument("--min-video-min", type=float, default=2.0)
@@ -511,22 +570,35 @@ def main():
 
     proc = None
     last_mtime = -1.0
+    last_hold, last_cap = None, args.max_concurrent
 
     def ensure_running(force_sync: bool = False):
-        nonlocal proc, last_mtime
+        nonlocal proc, last_mtime, last_hold, last_cap
+        hold, cap = pipe.hold_reason()
         restarted = False
         if not healthy(args.port):
             if proc is not None:
                 print("⚠ rust-srec đã tắt, đang khởi động lại...", flush=True)
-            proc = start_srec(srec_exe, args.port, srec_home, pipe.raw_dir, args.max_concurrent)
+            proc = start_srec(srec_exe, args.port, srec_home, pipe.raw_dir, cap)
+            last_cap = cap
             restarted = True
         mtime = usernames_file.stat().st_mtime if usernames_file.exists() else 0.0
-        if restarted or force_sync or mtime != last_mtime:
+        if cap != last_cap:
+            api("PATCH", "/config/global", args.port, json={"max_concurrent_downloads": cap})
+            last_cap = cap
+        if hold and not last_hold:
+            print(f"[VPS] ⏸ Ngừng bắt đầu phiên ghi mới: {hold}", flush=True)
+        elif last_hold and not hold:
+            print("[VPS] ▶ Tiếp tục ghi phiên mới.", flush=True)
+        if restarted or force_sync or mtime != last_mtime or hold or last_hold:
             ids = load_usernames(usernames_file)
             if ids:
-                sync_streamers(ids, args.port)
+                sync_streamers({u: (True, "HIGH") for u in ids}, args.port, hold=bool(hold),
+                               recording=recording_names(pipe.raw_dir))
+                if not hold:
+                    print(f"[VPS] Đang theo dõi {len(ids)} streamer (đích: {args.remote or pipe.merged_dir}).", flush=True)
                 last_mtime = mtime
-                print(f"[VPS] Đang theo dõi {len(ids)} streamer (đích: {args.remote or pipe.merged_dir}).", flush=True)
+        last_hold = hold
 
     try:
         ensure_running(force_sync=True)
@@ -546,12 +618,17 @@ def main():
                 flush=True,
             )
             if free_gb < args.min_free_gb:
-                print(f"⚠ Ổ đĩa VPS còn thấp ({free_gb:.2f} GB < {args.min_free_gb} GB), chờ luồng nền đẩy bớt lên OneDrive...", flush=True)
+                print(f"⚠ Ổ đĩa VPS còn thấp ({free_gb:.2f} GB < {args.min_free_gb} GB), hãy duyệt hoặc từ chối bớt video trong review/...", flush=True)
 
-            for _ in range(args.check_every):
+            for i in range(1, args.check_every + 1):
                 if STOP_REQUESTED:
                     break
                 time.sleep(1)
+                if i % 15 == 0:
+                    try:
+                        ensure_running()
+                    except Exception as e:
+                        print(f"[giới hạn] lỗi: {e!r}", flush=True)
     finally:
         print("[VPS] Dừng rust-srec và xử lý nốt video còn lại...", flush=True)
         if proc and proc.poll() is None:

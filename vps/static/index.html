@@ -69,6 +69,7 @@
 
   <div class="tabs">
     <button class="tab active" onclick="showTab('streamers',this)">👥 Streamers</button>
+    <button class="tab" onclick="showTab('review',this)">🎬 Duyệt video <span id="reviewCnt"></span></button>
     <button class="tab" onclick="showTab('onedrive',this)">☁ OneDrive</button>
     <button class="tab" onclick="showTab('settings',this)">✂ Cấu hình</button>
     <button class="tab" onclick="showTab('logs',this)">📜 Nhật ký</button>
@@ -107,14 +108,29 @@
     </div>
   </div>
 
+  <!-- TAB: DUYỆT VIDEO -->
+  <div id="tab-review" class="hide">
+    <div id="ytWarn" class="warn-bar hide">⚠ Chưa cấu hình YouTube. Chép <code>client_secret.json</code> và <code>token.json</code> vào <code>/opt/bigo-vps/secrets/</code> (xem vps/README.md).</div>
+    <div id="reviewPending"></div>
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:8px">Đã xử lý</div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Video</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
+          <tbody id="reviewBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <!-- TAB: ONEDRIVE -->
   <div id="tab-onedrive" class="hide">
     <div class="card">
       <div class="row" style="margin-bottom:12px">
         <select id="odDay" onchange="loadOdFiles()"></select>
         <select id="odSub" onchange="loadOdFiles()">
-          <option value="">Video dài (.mp4)</option>
           <option value="shorts">Clip ngắn 9:16 (shorts/)</option>
+          <option value="">Video dài cũ (.mp4)</option>
         </select>
         <button class="btn sec sm" onclick="loadOdDays()">↻ Tải lại OneDrive</button>
       </div>
@@ -134,8 +150,8 @@
         <label class="fld">Tự cắt clip ngắn 9:16
           <select id="s_auto_cut_shorts"><option value="true">Bật</option><option value="false">Tắt</option></select>
         </label>
-        <label class="fld">Chế độ đẩy OneDrive
-          <select id="s_shorts_only"><option value="false">Video dài + Shorts</option><option value="true">Chỉ Shorts (xóa dài)</option></select>
+        <label class="fld">Video full sau khi gộp
+          <select id="s_shorts_only"><option value="false">Vào hàng chờ duyệt</option><option value="true">Xóa, chỉ giữ Shorts</option></select>
         </label>
         <label class="fld">Độ dài mỗi clip (giây)<input id="s_clip_sec" type="number" min="10" max="180"></label>
         <label class="fld">Số clip tối đa / video<input id="s_max_clips" type="number" min="1" max="10"></label>
@@ -187,9 +203,10 @@ document.getElementById('loginForm').onsubmit = async (e) => {
 async function logout(){ await fetch('/api/logout',{method:'POST'}); showLogin(); }
 
 function showTab(name, el){
-  ['streamers','onedrive','settings','logs'].forEach(t => document.getElementById('tab-'+t).classList.toggle('hide', t!==name));
+  ['streamers','review','onedrive','settings','logs'].forEach(t => document.getElementById('tab-'+t).classList.toggle('hide', t!==name));
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   el.classList.add('active');
+  if (name === 'review') loadReview();
   if (name === 'onedrive') loadOdDays();
   if (name === 'settings') loadSettings();
   if (name === 'logs') loadLogs();
@@ -201,7 +218,9 @@ async function loadStatus(){
   const s = await api('/api/status');
   document.getElementById('srvTime').textContent = s.server_time + ' (VN)';
   const od = s.onedrive && s.onedrive.total_gb ? `${s.onedrive.free_gb} / ${s.onedrive.total_gb} GB` : 'Chưa kết nối';
+  const t = s.today, lim = (x, max, unit) => `${x}/${max > 0 ? max : '∞'} ${unit}`;
   document.getElementById('statsGrid').innerHTML = `
+    <div class="card"><div class="stat-k">Hôm nay</div><div class="stat-v" style="font-size:16px">${lim(t.videos, t.max_videos, 'video')}, ${lim(t.gb, t.max_gb, 'GB')}</div>${t.hold?`<div style="color:var(--warn);font-size:11px">⏸ Ngừng ghi phiên mới: ${esc(t.hold)}</div>`:''}</div>
     <div class="card"><div class="stat-k">Đang LIVE / Bật</div><div class="stat-v" style="color:var(--ok)">${s.live_count} <span style="font-size:14px;color:var(--muted)">/ ${s.enabled_count} (${s.total_streamers})</span></div></div>
     <div class="card"><div class="stat-k">rust-srec</div><div class="stat-v" style="color:${s.srec_healthy?'var(--ok)':'var(--err)'}">${s.srec_healthy?'Đang chạy':'Đã tắt'}</div></div>
     <div class="card"><div class="stat-k">RAM VPS / CPU</div><div class="stat-v">${s.ram_used_gb}/${s.ram_total_gb} GB <span style="font-size:13px;color:var(--muted)">(${s.cpu_load})</span></div></div>
@@ -281,6 +300,80 @@ async function saveSettings(){
   setTimeout(()=>document.getElementById('setMsg').textContent='', 2500);
 }
 
+// ---------- Duyệt video ----------
+const ST = {approved:'Chờ đăng', uploading:'Đang đăng', published:'Đã đăng', failed:'Lỗi', rejected:'Đã từ chối'};
+const fmtDur = s => `${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+const fmtTime = t => new Date(t*1000).toLocaleString('vi-VN', {timeZone:'Asia/Ho_Chi_Minh'});
+let REVIEW = [];
+
+async function loadReview(){
+  const d = await api('/api/review');
+  REVIEW = d.items;
+  const pending = d.items.filter(v => v.status === 'pending');
+  document.getElementById('reviewCnt').textContent = pending.length ? `(${pending.length})` : '';
+  document.getElementById('ytWarn').classList.toggle('hide', d.youtube_ready);
+
+  // Chỉ thêm/bớt thẻ, không vẽ lại thẻ cũ để không mất nội dung đang sửa hay ngắt video đang xem
+  const box = document.getElementById('reviewPending');
+  const ids = new Set(pending.map(v => 'rv-'+v.id));
+  [...box.children].forEach(c => { if (!ids.has(c.id)) c.remove(); });
+  [...pending].reverse().forEach(v => {
+    if (!document.getElementById('rv-'+v.id)) box.insertAdjacentHTML('afterbegin', reviewCard(v, d.privacy));
+  });
+  if (!box.children.length) box.innerHTML = '<div class="card" style="margin-bottom:12px;color:var(--muted)">Không có video nào chờ duyệt.</div>';
+
+  document.getElementById('reviewBody').innerHTML = d.items.filter(v => v.status !== 'pending').map(v => `
+    <tr>
+      <td>${v.youtube_url ? `<a href="${esc(v.youtube_url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}
+        <div style="color:var(--muted);font-size:12px">${esc(v.nickname)} · ${fmtTime(v.started_at)} · ${fmtDur(v.duration)} · ${(v.size/1e9).toFixed(2)} GB</div></td>
+      <td><span class="badge ${v.status==='published'?'b-live':v.status==='failed'?'b-err':'b-off'}">${v.retry_at ? 'Chờ quota' : ST[v.status]}${v.status==='uploading'?` ${v.progress}%`:''}</span>
+        ${v.status==='uploading'?`<div><progress max="100" value="${v.progress}"></progress></div>`:''}
+        ${v.error?`<div style="color:#fca5a5;font-size:11px;max-width:300px">${esc(v.error)}${v.retry_at?` (từ ${fmtTime(v.retry_at)})`:''}</div>`:''}</td>
+      <td class="row">
+        ${v.status==='failed'?`<button class="btn sm" onclick="retryVideo(${v.id})">Thử lại</button>`:''}
+        ${['failed','approved'].includes(v.status)?`<button class="btn err sm" onclick="rejectVideo(${v.id})">Từ chối</button>`:''}
+      </td>
+    </tr>`).join('') || '<tr><td colspan="3" style="color:var(--muted)">Chưa có.</td></tr>';
+}
+
+function reviewCard(v, privacy){
+  return `
+  <div class="card" id="rv-${v.id}" style="margin-bottom:12px">
+    <div class="row" style="align-items:flex-start;gap:14px">
+      <video controls preload="none" src="/api/review/${v.id}/video" style="width:240px;height:400px;max-width:100%;background:#000;border-radius:8px"></video>
+      <div style="flex:1;min-width:240px;display:flex;flex-direction:column;gap:8px">
+        <div><b>${esc(v.nickname)}</b> <span style="color:var(--muted);font-size:12px">(${esc(v.streamer)}) · ${fmtTime(v.started_at)} · ${fmtDur(v.duration)} · ${(v.size/1e9).toFixed(2)} GB</span></div>
+        <label class="fld">Tiêu đề<input class="r-title" maxlength="100" value="${esc(v.title)}"></label>
+        <label class="fld">Mô tả<textarea class="r-desc">${esc(v.description)}</textarea></label>
+        <label class="fld">Tags (cách nhau dấu phẩy)<input class="r-tags" value="${esc(v.tags.join(', '))}"></label>
+        <div class="row">
+          <button class="btn ok" onclick="approveVideo(${v.id}, this)">Duyệt & đăng YouTube</button>
+          <button class="btn err" onclick="rejectVideo(${v.id})">Từ chối</button>
+          <span style="color:var(--muted);font-size:12px">Chế độ: ${esc(privacy)}</span>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function errText(e){ try { const d = JSON.parse(e.message).detail; return typeof d === 'string' ? d : JSON.stringify(d); } catch(_) { return e.message; } }
+async function reviewPost(id, action, body){
+  try { await api(`/api/review/${id}/${action}`, {method:'POST', body: JSON.stringify(body||{})}); }
+  catch(e){ alert(errText(e)); }
+  loadReview().catch(()=>{});
+}
+async function approveVideo(id, btn){
+  const c = document.getElementById('rv-'+id), val = s => c.querySelector(s).value;
+  btn.disabled = true;
+  await reviewPost(id, 'approve', {title: val('.r-title'), description: val('.r-desc'), tags: val('.r-tags').split(',')});
+  btn.disabled = false;
+}
+function retryVideo(id){
+  const v = REVIEW.find(x => x.id === id);
+  reviewPost(id, 'approve', {title: v.title, description: v.description, tags: v.tags});
+}
+function rejectVideo(id){ if (confirm('Từ chối và xoá vĩnh viễn video này khỏi VPS?')) reviewPost(id, 'reject'); }
+
 async function loadOdDays(){
   const d = await api('/api/onedrive/days');
   const sel = document.getElementById('odDay');
@@ -317,7 +410,7 @@ async function loadLogs(){
 }
 
 async function refreshAll(){
-  try { await Promise.all([loadStatus(), loadStreamers()]); } catch(_) {}
+  try { await Promise.all([loadStatus(), loadStreamers(), loadReview()]); } catch(_) {}
 }
 
 async function initApp(){

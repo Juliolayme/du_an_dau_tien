@@ -2,7 +2,9 @@
 
 Chạy chung 1 tiến trình nhẹ (~40-60 MB RAM):
 - Quản lý tiến trình `rust-srec` (tự khởi động lại, đồng bộ streamer, bật/tắt, xóa, ưu tiên, ghi chú).
-- Vòng lặp nền tự động gộp `.flv` -> `.mp4`, cắt clip ngắn 9:16 (dance + sôi nổi) và `rclone move` lên OneDrive 1 TB.
+- Vòng lặp nền tự động gộp `.flv` -> `.mp4`, cắt clip ngắn 9:16 (dance + sôi nổi) và `rclone move` clip lên OneDrive 1 TB.
+- Video full vào hàng chờ duyệt (`review/` + SQLite); duyệt xong thì đăng YouTube bằng luồng nền.
+- Giới hạn mỗi ngày: MAX_VIDEOS_PER_DAY, MAX_GB_PER_DAY (0 = không giới hạn).
 - Giao diện web quản lý (FastAPI + HTML responsive, bảo vệ bằng mật khẩu).
 """
 import collections
@@ -26,12 +28,14 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 # Tái sử dụng hàm xử lý media/highlight/rust-srec từ record_vps.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import record_vps as rv  # noqa: E402
+import review_store as rs  # noqa: E402
+import youtube_upload as yt  # noqa: E402
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -85,7 +89,14 @@ class Manager:
 
         self.proc: subprocess.Popen | None = None
         self.stop_event = threading.Event()
-        self.job_queue: queue.Queue[tuple[Path, str]] = queue.Queue()
+        self.store = rs.ReviewStore(self.work_dir)
+        self.max_videos = int(rs.env_limit("MAX_VIDEOS_PER_DAY", 20))
+        self.max_gb = rs.env_limit("MAX_GB_PER_DAY", 35)
+        self.hold = ""  # lý do đang ngừng bắt đầu phiên mới
+        self._cap: int | None = None
+        self.sync_lock = threading.RLock()
+        self.merge_lock = threading.Lock()
+        self.job_queue: queue.Queue[tuple[Path, str, int | None]] = queue.Queue()
         self._od_cache: tuple[float, dict] = (0.0, {})
         self._worker_thread: threading.Thread | None = None
         self._monitor_thread: threading.Thread | None = None
@@ -145,11 +156,15 @@ class Manager:
     # ---------- Lifecycle ----------
     def start(self):
         self.stop_event.clear()
+        for v in self.store.recover():
+            self.job_queue.put((self.store.path(v), v["day"], v["id"]))
+        threading.Thread(target=self._upload_loop, daemon=True).start()
         self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._worker_thread.start()
         if not self.no_srec:
             self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
             self._monitor_thread.start()
+            threading.Thread(target=self._limit_loop, daemon=True).start()
         self.log("Web Dashboard đã khởi động.")
 
     def stop(self):
@@ -173,9 +188,10 @@ class Manager:
             return False
         try:
             self.log("Khởi động rust-srec...")
+            self._cap = self.day_status()["cap"]
             self.proc = rv.start_srec(
                 self.srec_exe, self.srec_port, self.srec_home,
-                self.raw_dir, int(self.settings["max_concurrent"]),
+                self.raw_dir, self._cap,
             )
             self.sync_all_streamers()
             self.log("rust-srec đã sẵn sàng.")
@@ -196,30 +212,24 @@ class Manager:
         self.proc = None
         return self.ensure_srec()
 
-    def sync_all_streamers(self):
+    def sync_all_streamers(self, hold: str | None = None):
+        """hold=None: tự tính lại giới hạn."""
         if not rv.healthy(self.srec_port):
             return
-        ids = self._read_usernames_list()
-        have = {s["name"].lower(): s for s in rv.streamers(self.srec_port)}
-        wanted = {u.lower(): u for u in ids}
-        for k, u in sorted(wanted.items()):
-            m = self.meta.get(k, {})
-            enabled = m.get("enabled", True)
-            prio = m.get("priority", "HIGH")
-            if k in have:
-                s = have[k]
-                if s["enabled"] != enabled or s.get("priority") != prio:
-                    rv.api("PUT", f"/streamers/{s['id']}", self.srec_port, json={"enabled": enabled, "priority": prio})
-            else:
-                rv.api("POST", "/streamers", self.srec_port, json={
-                    "name": u, "url": f"https://www.bigo.tv/{u}", "enabled": enabled, "priority": prio
-                })
-        for k, s in have.items():
-            if k not in wanted:
-                try:
-                    rv.api("DELETE", f"/streamers/{s['id']}", self.srec_port)
-                except Exception:
-                    rv.api("PUT", f"/streamers/{s['id']}", self.srec_port, json={"enabled": False})
+        with self.sync_lock:
+            hold = self.day_status()["hold"] if hold is None else hold
+            wanted = {}
+            for u in self._read_usernames_list():
+                m = self.meta.get(u.lower(), {})
+                wanted[u] = (m.get("enabled", True), m.get("priority", "HIGH"))
+            rv.sync_streamers(wanted, self.srec_port, hold=bool(hold),
+                              recording=rv.recording_names(self.raw_dir), delete_missing=True)
+            # Chỉ ghi nhận sau khi đồng bộ thành công, để lần lỗi sẽ được thử lại ở vòng sau
+            was, self.hold = self.hold, hold
+            if hold and not was:
+                self.log(f"⏸ Ngừng bắt đầu phiên ghi mới: {hold}")
+            elif was and not hold:
+                self.log("▶ Tiếp tục ghi phiên mới.")
 
     # ---------- Streamer CRUD ----------
     def list_streamers_view(self) -> list[dict]:
@@ -244,7 +254,7 @@ class Manager:
                 "id": u,
                 "srec_id": s.get("id"),
                 "nickname": self.nicks.get(k, ""),
-                "enabled": s.get("enabled", m.get("enabled", True)),
+                "enabled": m.get("enabled", True),  # ý muốn người dùng, không phải trạng thái tạm ngừng do giới hạn
                 "priority": s.get("priority", m.get("priority", "HIGH")),
                 "state": s.get("state", "OFFLINE" if not rv.healthy(self.srec_port) else "NOT_LIVE"),
                 "last_error": s.get("last_error") or "",
@@ -319,10 +329,14 @@ class Manager:
         for u, items in segs.items():
             ss, end = [], None
             for st, f, title in sorted(items):
+                try:
+                    mtime = os.path.getmtime(f)
+                except FileNotFoundError:  # luồng khác vừa gộp xong và xoá
+                    continue
                 if end is None or st.timestamp() - end > gap:
                     ss.append([])
                 ss[-1].append((st, f, title))
-                end = max(end or 0, os.path.getmtime(f))
+                end = max(end or 0, mtime)
             res[u] = ss
         return res
 
@@ -400,7 +414,58 @@ class Manager:
         self.log(f"⚠ Lỗi rclone ({local_path.name}): {p.stderr[-200:]}")
         return False
 
+    # ---------- Giới hạn mỗi ngày ----------
+    def day_status(self) -> dict:
+        videos, size = self.store.usage()
+        n_open = sum(len(ss) for ss in self._sessions_by_user().values())
+        gb = size / 1e9
+        return {
+            "videos": videos, "max_videos": self.max_videos, "open_sessions": n_open,
+            "gb": round(gb, 1), "max_gb": self.max_gb,
+            "hold": rs.hold_reason(
+                videos, n_open, gb, self.max_videos, self.max_gb,
+                shutil.disk_usage(self.work_dir).free / 1e9, float(self.settings["min_free_gb"])),
+            "cap": rs.concurrency_cap(
+                int(self.settings["max_concurrent"]), videos, n_open,
+                len(rv.recording_names(self.raw_dir)), self.max_videos),
+        }
+
+    def apply_limits(self):
+        """Cập nhật bộ đếm và bật/tắt việc bắt đầu phiên mới. Sang ngày mới bộ đếm về 0 nên tự ghi lại."""
+        with self.sync_lock:
+            self.store.track_downloads(self.raw_dir)
+            st = self.day_status()
+            if not rv.healthy(self.srec_port):
+                return
+            if st["cap"] != self._cap:
+                rv.api("PATCH", "/config/global", self.srec_port, json={"max_concurrent_downloads": st["cap"]})
+                self._cap = st["cap"]
+            if st["hold"] or self.hold:
+                self.sync_all_streamers(st["hold"])
+
+    def _limit_loop(self):
+        while not self.stop_event.wait(15):
+            try:
+                self.apply_limits()
+            except Exception as e:
+                self.log(f"[giới hạn] lỗi: {e!r}")
+
+    def _upload_loop(self):
+        while not self.stop_event.wait(3):
+            try:
+                v = self.store.claim_next()
+                if v:
+                    self.log(f"⬆ Bắt đầu đăng YouTube: {v['title']}")
+                    yt.process(self.store, v, self.log, self.stop_event)
+            except Exception as e:
+                self.log(f"⚠ Lỗi luồng đăng YouTube: {e!r}")
+
     def merge_ready(self, final: bool = False) -> int:
+        with self.merge_lock:  # nút "Gộp ngay" và vòng lặp nền không được gộp trùng 1 phiên
+            return self._merge_ready(final)
+
+    def _merge_ready(self, final: bool) -> int:
+        self.store.track_downloads(self.raw_dir)
         quiet_min = int(self.settings["session_end_min"])
         now = time.time()
         merged_count = 0
@@ -423,20 +488,29 @@ class Manager:
                 if not part:
                     continue
                 day = s[0][0].astimezone(VN).strftime("%Y-%m-%d")
-                base = f"{self.nickname(u)} - {rv.clean_name(next((t for *_, t in s if t.strip()), ''))} - {s[0][0].astimezone(VN):%d-%m-%Y %Hh%M}"
-                out, idx = self.merged_dir / f"{base}.mp4", 2
+                live_title = next((t for *_, t in s if t.strip()), "")
+                base = f"{self.nickname(u)} - {rv.clean_name(live_title)} - {s[0][0].astimezone(VN):%d-%m-%Y %Hh%M}"
+                shorts_only = bool(self.settings.get("shorts_only", False))
+                out_dir = self.merged_dir if shorts_only else self.store.review_dir
+                out, idx = out_dir / f"{base}.mp4", 2
                 while out.exists():
-                    out, idx = self.merged_dir / f"{base} ({idx}).mp4", idx + 1
+                    out, idx = out_dir / f"{base} ({idx}).mp4", idx + 1
                 t0 = time.time()
                 how, err = self._merge_file(part, out)
                 if how:
-                    mins = sum(d for _, d, _, _ in part) / 60
+                    secs = sum(d for _, d, _, _ in part)
+                    mins = secs / 60
+                    vid = None
+                    if shorts_only:
+                        self.store.count_video()
+                    else:
+                        vid = self.store.add_video(out, u, self.nickname(u), day, s[0][0], secs, live_title)
                     self.log(f"✓ Gộp {out.name} ({len(part)} đoạn, {how}, {mins:.1f}p, {time.time() - t0:.0f}s)")
                     for f, *_ in part:
                         for x in (f, f[:-4] + ".jpg"):
                             if os.path.exists(x):
                                 os.remove(x)
-                    self.job_queue.put((out, day))
+                    self.job_queue.put((out, day, vid))
                     merged_count += 1
                 else:
                     self.log(f"✗ Gộp lỗi {u}: {err}")
@@ -449,7 +523,7 @@ class Manager:
     def _worker_loop(self):
         while not self.stop_event.is_set():
             try:
-                mp4_path, day = self.job_queue.get(timeout=2)
+                mp4_path, day, vid = self.job_queue.get(timeout=2)
             except queue.Empty:
                 continue
             try:
@@ -470,14 +544,14 @@ class Manager:
                                 self.upload_file(short_out, day, subdir="shorts")
                             else:
                                 self.log(f"✗ Lỗi cắt clip {idx}: {err}")
-                if mp4_path.exists():
-                    if self.settings.get("shorts_only", False):
-                        mp4_path.unlink(missing_ok=True)
-                    else:
-                        self.upload_file(mp4_path, day, subdir="")
+                if vid is None:  # chế độ chỉ giữ clip ngắn
+                    mp4_path.unlink(missing_ok=True)
             except Exception as e:
                 self.log(f"⚠ Lỗi luồng nền ({mp4_path.name}): {e!r}")
             finally:
+                # Đang tắt dịch vụ thì để nguyên, lần khởi động sau cắt lại
+                if vid is not None and not self.stop_event.is_set():
+                    self.store.finish_clips(vid)
                 self.job_queue.task_done()
 
     def _monitor_loop(self):
@@ -519,6 +593,7 @@ class Manager:
             "total_streamers": len(s_list),
             "raw_flv_count": len(glob.glob(str(self.raw_dir / "*.flv"))),
             "queue_size": self.job_queue.qsize(),
+            "today": self.day_status(),
             "ram_used_gb": ram_used,
             "ram_total_gb": ram_total,
             "cpu_load": load,
@@ -622,6 +697,12 @@ class UpdateStreamerReq(BaseModel):
     note: str | None = None
 
 
+class ApproveReq(BaseModel):
+    title: str
+    description: str = ""
+    tags: list[str] = []
+
+
 class SettingsReq(BaseModel):
     auto_cut_shorts: bool | None = None
     shorts_only: bool | None = None
@@ -712,13 +793,64 @@ def api_put_settings(req: SettingsReq):
     patch = req.model_dump(exclude_none=True)
     mgr.settings.update(patch)
     mgr._save_json(mgr.settings_file, mgr.settings)
-    if "max_concurrent" in patch and rv.healthy(mgr.srec_port):
+    if "max_concurrent" in patch or "min_free_gb" in patch:
         try:
-            rv.api("PATCH", "/config/global", mgr.srec_port, json={"max_concurrent_downloads": int(mgr.settings["max_concurrent"])})
+            mgr.apply_limits()
         except Exception:
             pass
     mgr.log(f"Đã lưu cấu hình: {patch}")
     return mgr.settings
+
+
+def _review_action(fn):
+    try:
+        v = fn()
+    except KeyError:
+        raise HTTPException(404, "Không tìm thấy video")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except rs.InvalidTransition as e:
+        raise HTTPException(409, str(e))
+    return _review_view(v)
+
+
+def _review_view(v: dict) -> dict:
+    keys = ("id", "streamer", "nickname", "started_at", "created_at", "duration", "size", "status",
+            "title", "description", "tags", "progress", "error", "retry_at", "youtube_url")
+    return {k: v[k] for k in keys}  # không trả upload_uri ra ngoài
+
+
+@app.get("/api/review", dependencies=[Depends(require_auth)])
+def api_review_list():
+    return {
+        "items": [_review_view(v) for v in mgr.store.list_videos()],
+        "youtube_ready": yt.configured(), "privacy": yt.privacy_status(),
+    }
+
+
+@app.get("/api/review/{vid}/video", dependencies=[Depends(require_auth)])
+def api_review_video(vid: int):
+    v = mgr.store.get(vid)
+    if not v or v["status"] in (rs.PUBLISHED, rs.REJECTED) or not mgr.store.path(v).is_file():
+        raise HTTPException(404, "Không tìm thấy video")
+    # FileResponse hỗ trợ HTTP Range và đọc file theo từng khối nhỏ
+    return FileResponse(mgr.store.path(v), media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/review/{vid}/approve", dependencies=[Depends(require_auth)])
+def api_review_approve(vid: int, req: ApproveReq):
+    if not yt.configured():
+        raise HTTPException(409, "Chưa cấu hình YouTube: thiếu client_secret.json hoặc token.json trong thư mục secrets")
+    v = _review_action(lambda: mgr.store.approve(vid, req.title, req.description, req.tags))
+    mgr.log(f"👍 Đã duyệt: {v['title']}")
+    return v
+
+
+@app.post("/api/review/{vid}/reject", dependencies=[Depends(require_auth)])
+def api_review_reject(vid: int):
+    v = _review_action(lambda: mgr.store.reject(vid))
+    mgr.log(f"👎 Đã từ chối và xoá: {v['title']}")
+    return v
 
 
 @app.get("/api/logs", dependencies=[Depends(require_auth)])
