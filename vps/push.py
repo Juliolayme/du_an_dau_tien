@@ -13,7 +13,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 DISK_WARN_GB = 5
-DISK_INTERVAL = 6 * 3600
+ALERT_INTERVAL = 6 * 3600
+QUEUE_LIMIT = 50
+JOB_LIMIT = 2 * 3600
 CHECK_EVERY = 60
 # Chỉ gửi tới máy chủ push thật của trình duyệt, không cho đăng ký URL tuỳ ý
 PUSH_HOSTS = ("push.apple.com", "fcm.googleapis.com", "push.services.mozilla.com", "notify.windows.com")
@@ -114,7 +116,8 @@ class Notifier:
 
     def __init__(self, store: PushStore, vapid_file: Path, subject: str, status, log, send=send_webpush):
         self.store, self.vapid_file, self.subject = store, Path(vapid_file), subject
-        self.status, self.log, self._send = status, log, send  # status() -> (percent, "YYYY-MM", free_gb, min_free_gb)
+        self.status, self.log, self._send = status, log, send
+        # status() -> (percent, "YYYY-MM", free_gb, min_free_gb, số FLV chờ ghép, (tên việc, bắt đầu lúc) | None)
         self.queue: queue.Queue[tuple[str, str, str, str]] = queue.Queue()
         self.key_lock = threading.Lock()
         self._vapid: dict | None = None
@@ -161,7 +164,7 @@ class Notifier:
 
     def check(self, now: float | None = None, stop: threading.Event | None = None):
         now = time.time() if now is None else now
-        percent, month, free, min_free = self.status()
+        percent, month, free, min_free, waiting, job = self.status()
         for level in (90, 70):
             if percent is not None and percent >= level:
                 # Vượt 90% thì coi như đã báo cả mốc 70%
@@ -170,12 +173,19 @@ class Notifier:
                             f"Tháng này đã dùng {percent:g}% hạn mức.", "bandwidth", "bandwidth", stop=stop)
                 break
         if free < min_free:
-            self._alert(["disk_min", "disk_warn"], DISK_INTERVAL, now, "⛔ Ổ đĩa VPS gần đầy",
-                        f"Chỉ còn {free:.1f} GB, đã ngừng ghi phiên mới (trừ VIP). Hãy duyệt bớt video.",
+            self._alert(["disk_min", "disk_warn"], ALERT_INTERVAL, now, "⛔ Ổ đĩa VPS gần đầy",
+                        f"Chỉ còn {free:.1f} GB, đang tạm ngừng ghi (trừ VIP). Hãy duyệt bớt video.",
                         "review", "disk", stop=stop)
         elif free < DISK_WARN_GB:
-            self._alert(["disk_warn"], DISK_INTERVAL, now, "⚠️ Ổ đĩa VPS sắp đầy",
-                        f"Còn {free:.1f} GB trống. Hãy duyệt bớt video.", "review", "disk", stop=stop)
+            self._alert(["disk_warn"], ALERT_INTERVAL, now, "⚠️ Ổ đĩa VPS sắp đầy",
+                        f"Còn {free:.1f} GB trống, đang tạm ngừng ghi (trừ VIP). Hãy duyệt bớt video.", "review", "disk", stop=stop)
+
+        if waiting > QUEUE_LIMIT:
+            self._alert(["queue"], ALERT_INTERVAL, now, "⚠️ Hàng đợi ghép video quá dài",
+                        f"{waiting} file FLV đang chờ ghép.", "overview", "queue", stop=stop)
+        if job and now - job[1] > JOB_LIMIT:
+            self._alert([f"job:{job[1]:.0f}"], None, now, "🐌 Một việc xử lý chạy quá 2 giờ", job[0],
+                        "overview", "job", stop=stop)
 
     def run(self, stop: threading.Event):
         next_check = 0.0

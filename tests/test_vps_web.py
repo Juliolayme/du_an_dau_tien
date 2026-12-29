@@ -147,7 +147,7 @@ def vip(tmp_path, monkeypatch):
     m = web_app.Manager()
     (tmp_path / "u.txt").write_text("v1\nh1\nn1\n")
     m.meta = {k: {"enabled": True, "priority": p, "note": ""} for k, p in (("v1", "VIP"), ("n1", "NORMAL"))}
-    m.settings["min_free_gb"] = 0
+    m.disk.update = lambda *_: False
     srec = {k: {"id": k, "name": k, "enabled": True, "priority": "HIGH", "state": "LIVE"} for k in ("v1", "h1", "n1")}
 
     def api(method, path, port, json=None, **_kw):
@@ -187,16 +187,18 @@ def test_vip_ignores_daily_limit_and_owns_reserved_slots(vip):
     assert (srec["h1"]["priority"], srec["n1"]["priority"]) == ("HIGH", "NORMAL")
 
 
-def test_low_disk_cuts_others_only_while_vip_is_live(vip):
+def test_low_disk_cuts_everyone_except_vip(vip):
     m, srec, record = vip
     record("h1", "n1")
-    m.settings["min_free_gb"] = 1e9
-    srec["v1"]["state"] = "NOT_LIVE"
+    m.disk.update = lambda *_: True
     m.apply_limits()
-    assert enabled(srec) == {"v1", "h1", "n1"}  # phiên đang ghi vẫn chạy hết
-    srec["v1"]["state"] = "LIVE"
+    assert enabled(srec) == {"v1"}  # cắt cả phiên đang ghi
+    m.meta["v1"]["priority"] = "HIGH"  # không có VIP nào
     m.apply_limits()
-    assert enabled(srec) == {"v1"}
+    assert enabled(srec) == set()
+    m.disk.update = lambda *_: False
+    m.apply_limits()
+    assert enabled(srec) == {"v1", "h1", "n1"}
 
 
 def test_full_slots_cut_one_normal_for_waiting_vip(vip):

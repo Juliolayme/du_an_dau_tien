@@ -324,6 +324,7 @@ async function loadStatus(){
   const s = await api('/api/status');
   document.getElementById('srvTime').textContent = s.server_time + ' (VN)';
   const od = s.onedrive && s.onedrive.total_gb ? `${s.onedrive.free_gb} / ${s.onedrive.total_gb} GB` : 'Chưa kết nối';
+  const q = s.processing, slow = q.job && q.job.seconds > 7200;
   const t = s.today, lim = (x, max, unit) => `${x}/${max > 0 ? max : '∞'} ${unit}`;
   document.getElementById('statsGrid').innerHTML = `
     <div class="card"><div class="stat-k">Hôm nay</div><div class="stat-v" style="font-size:16px">${lim(t.videos, t.max_videos, 'video')}, ${lim(t.gb, t.max_gb, 'GB')}</div>${t.hold?`<div style="color:var(--warn);font-size:11px">⏸ Ngừng ghi phiên mới: ${esc(t.hold)}</div>`:''}</div>
@@ -332,7 +333,10 @@ async function loadStatus(){
     <div class="card"><div class="stat-k">RAM VPS / CPU</div><div class="stat-v">${s.ram_used_gb}/${s.ram_total_gb} GB <span style="font-size:13px;color:var(--muted)">(${s.cpu_load})</span></div></div>
     <div class="card"><div class="stat-k">Trống ổ VPS</div><div class="stat-v">${s.disk_free_gb} GB</div></div>
     <div class="card"><div class="stat-k">OneDrive trống</div><div class="stat-v" style="font-size:16px">${od}</div></div>
-    <div class="card"><div class="stat-k">Đoạn .flv / Chờ xử lý</div><div class="stat-v">${s.raw_flv_count} <span style="font-size:14px;color:var(--muted)">/ ${s.queue_size}</span></div></div>
+    <div class="card" style="grid-column:1/-1"><div class="stat-k">Hàng đợi xử lý</div>
+      <div class="stat-v" style="${q.overloaded?'color:var(--warn)':''}">${q.overloaded?'⚠ ':''}${q.flv_waiting} FLV chờ ghép</div>
+      <div style="color:var(--muted);font-size:12px;margin-top:4px">${q.sessions_waiting} phiên · ${q.clips_waiting} video chờ cắt clip · tổng ${s.raw_flv_count} FLV trên ổ (gồm đang ghi)</div>
+      <div style="font-size:12px;margin-top:4px;overflow-wrap:anywhere;${slow?'color:var(--warn)':''}">${q.job ? `${slow?'⚠':'▶'} ${esc(q.job.name)} · đã chạy ${fmtDur(q.job.seconds)}` : 'Không có việc nào đang chạy'}</div></div>
   `;
 }
 
@@ -455,7 +459,7 @@ async function addStreamers(){
 async function updStreamer(id, patch){ await api('/api/streamers/'+encodeURIComponent(id), {method:'PATCH', body:JSON.stringify(patch)}); loadStreamers(); }
 async function delStreamer(id){ if(!confirm('Xóa streamer '+id+'?')) return; await api('/api/streamers/'+encodeURIComponent(id), {method:'DELETE'}); refreshAll(); }
 async function restartSrec(){ await api('/api/srec/restart', {method:'POST'}); setTimeout(refreshAll, 1500); }
-async function mergeNow(){ const r = await api('/api/merge-now', {method:'POST'}); alert(`Đã gộp ${r.merged} phiên live.`); refreshAll(); }
+async function mergeNow(){ try { const r = await api('/api/merge-now', {method:'POST'}); alert(`Đã gộp ${r.merged} phiên live.`); } catch(e) { alert(errText(e)); } refreshAll(); }
 
 async function loadSettings(){
   const s = await api('/api/settings');

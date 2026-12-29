@@ -20,7 +20,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -74,7 +73,8 @@ class Manager:
         self.raw_dir = self.work_dir / "raw"
         self.merged_dir = self.work_dir / "merged"
         self.shorts_dir = self.work_dir / "shorts"
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="bigo_web_"))
+        self.tmp_dir = self.work_dir / "tmp"  # cùng ổ với review/ để đổi chỗ file tức thì
+        self.disk = rs.DiskGuard()
         for d in (self.work_dir, self.raw_dir, self.merged_dir, self.shorts_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -118,6 +118,7 @@ class Manager:
         return (
             self.bandwidth.summary()["percent"], datetime.datetime.now(VN).strftime("%Y-%m"),
             shutil.disk_usage(self.work_dir).free / 1e9, float(self.settings["min_free_gb"]),
+            rv.waiting_flv(self._sessions_by_user(), int(self.settings["session_end_min"]))[0], rv.FFMPEG.job,
         )
 
     def _load_json(self, path: Path, default):
@@ -175,6 +176,8 @@ class Manager:
     # ---------- Lifecycle ----------
     def start(self):
         self.stop_event.clear()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)  # file dở của lần chạy trước
+        self.tmp_dir.mkdir(parents=True)
         for v in self.store.recover():
             self.job_queue.put((self.store.path(v), v["day"], v["id"]))
         threading.Thread(target=self._upload_loop, daemon=True).start()
@@ -260,9 +263,11 @@ class Manager:
         return out
 
     def _pick_cut(self, st: dict) -> set[str]:
-        """ID phải cắt ngang để giữ phiên live của VIP; rỗng nếu VIP không gặp vấn đề."""
+        """ID phải cắt ngang: mọi người trừ VIP khi ổ đĩa sắp đầy, hoặc 1 người khi VIP hết luồng ghi."""
         wanted = {u.lower(): p for u, (enabled, p) in self._wanted().items() if enabled}
         vips = {k for k, p in wanted.items() if p == "VIP"}
+        if st["disk_low"]:  # dành toàn bộ chỗ trống còn lại cho VIP
+            return rv.recording_names(self.raw_dir) - vips
         if not vips:
             return set()
         live = {s["name"].lower() for s in rv.streamers(self.srec_port) if s.get("state") == "LIVE"}
@@ -271,8 +276,6 @@ class Manager:
         vip_on = vips & (live | recording)
         if not vip_on or not others:
             return set()
-        if st["disk_low"]:
-            return others  # dành toàn bộ chỗ trống còn lại cho VIP
         # VIP đang live mà chưa ghi được do hết luồng: cắt 1 người mỗi phút, NORMAL trước
         full = len(recording) >= st["cap"] + rs.HIGH_EXTRA_SLOTS
         if (vips & live) - recording and full and time.time() - self._last_preempt > 60:
@@ -389,64 +392,6 @@ class Manager:
             res[u] = ss
         return res
 
-    def _merge_file(self, part, out: Path) -> tuple[str | None, str]:
-        tmp = self.tmp_dir / f"merging_{threading.get_ident()}.mp4"
-        w, h = 540, 900
-        run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)
-        if len({q for _, _, q, _ in part}) == 1:
-            lst = self.tmp_dir / f"list_{threading.get_ident()}.txt"
-            lst.write_text("".join("file '" + f.replace("'", "'\\''") + "'\n" for f, *_ in part), encoding="utf-8")
-            p = run([
-                "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-                "-c", "copy", *(["-tag:v", "hvc1"] if part[0][2].startswith("hevc") else []),
-                "-movflags", "+faststart", str(tmp),
-            ])
-            if p.returncode == 0:
-                shutil.move(str(tmp), str(out))
-                return "giữ nguyên", ""
-        n, audio = len(part), all(a for *_, a in part)
-        fc = "".join(
-            f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}];"
-            for i in range(n)
-        )
-        if audio:
-            fc += "".join(f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}];" for i in range(n))
-            fc += "".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"
-            maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
-        else:
-            fc += "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
-            maps = ["-map", "[v]"]
-        p = run([
-            "ffmpeg", "-v", "error", "-y", *sum([["-i", f] for f, *_ in part], []),
-            "-filter_complex", fc, *maps, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-            "-threads", "2", "-movflags", "+faststart", str(tmp),
-        ])
-        if p.returncode == 0:
-            shutil.move(str(tmp), str(out))
-            return "encode lại", ""
-        return None, p.stderr[-400:]
-
-    def _cut_short(self, src: Path, start_sec: float, clip_sec: int, out_path: Path, has_audio: bool) -> tuple[bool, str]:
-        tmp = self.tmp_dir / f"short_{threading.get_ident()}.mp4"
-        vf = (
-            "[0:v]split=2[bg][fg];"
-            "[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=20:5[bg2];"
-            "[fg]scale=720:1280:force_original_aspect_ratio=decrease[fg2];"
-            "[bg2][fg2]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[v]"
-        )
-        cmd = [
-            "ffmpeg", "-v", "error", "-y", "-ss", str(start_sec), "-i", str(src), "-t", str(clip_sec),
-            "-filter_complex", vf, "-map", "[v]",
-            *(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"] if has_audio else ["-an"]),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2", "-movflags", "+faststart", str(tmp),
-        ]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        if p.returncode == 0 and tmp.exists():
-            shutil.move(str(tmp), str(out_path))
-            return True, ""
-        return False, p.stderr[-300:]
-
     def upload_file(self, local_path: Path, day: str, subdir: str = "") -> bool:
         remote = (self.settings.get("remote") or "").strip().rstrip("/")
         if not remote or not local_path.exists() or not shutil.which("rclone"):
@@ -466,18 +411,20 @@ class Manager:
     # ---------- Giới hạn mỗi ngày ----------
     def day_status(self) -> dict:
         videos, size = self.store.usage()
-        n_open = sum(len(ss) for ss in self._sessions_by_user().values())
+        sessions = self._sessions_by_user()
+        n_open = sum(len(ss) for ss in sessions.values())
+        flv_waiting, sessions_waiting = rv.waiting_flv(sessions, int(self.settings["session_end_min"]))
         gb = size / 1e9
         free = shutil.disk_usage(self.work_dir).free / 1e9
-        min_free = float(self.settings["min_free_gb"])
+        disk_low = self.disk.update(free, flv_waiting, float(self.settings["min_free_gb"]))
         vips = {u.lower() for u, (enabled, p) in self._wanted().items() if enabled and p == "VIP"}
         return {
             "videos": videos, "max_videos": self.max_videos, "open_sessions": n_open,
             "gb": round(gb, 1), "max_gb": self.max_gb,
             "hold": rs.hold_reason(
                 videos, n_open, gb, self.max_videos, self.max_gb,
-                free, min_free),
-            "disk_low": free < min_free,
+                disk_low, free),
+            "disk_low": disk_low, "flv_waiting": flv_waiting, "sessions_waiting": sessions_waiting,
             # Có VIP thì HIGH/NORMAL như nhau trong rust-srec, nên tự giữ 2 suất cuối ngày cho HIGH
             "hold_normal": bool(vips) and 0 < self.max_videos <= videos + n_open + rs.HIGH_EXTRA_SLOTS,
             "cap": rs.concurrency_cap(
@@ -498,7 +445,7 @@ class Manager:
             cut, was_cut = self._pick_cut(st), self._cut
             changed = cut != was_cut or st["hold_normal"] != self._hold_normal
             if cut - was_cut:
-                self.log(f"✂ Cắt phiên của {', '.join(sorted(cut - was_cut))} để giữ phiên live của VIP")
+                self.log(f"✂ Cắt phiên của {', '.join(sorted(cut - was_cut))}: {'ổ đĩa sắp đầy' if st['disk_low'] else 'nhường luồng cho VIP'}")
             self._cut, self._hold_normal = cut, st["hold_normal"]
             if st["hold"] or self.hold or cut or self._hold_normal or changed:
                 try:
@@ -530,6 +477,15 @@ class Manager:
         with self.merge_lock:  # nút "Gộp ngay" và vòng lặp nền không được gộp trùng 1 phiên
             return self._merge_ready(final)
 
+    def processing_status(self, day: dict) -> dict:
+        job = rv.FFMPEG.job
+        return {
+            "flv_waiting": day["flv_waiting"], "sessions_waiting": day["sessions_waiting"],
+            "clips_waiting": self.job_queue.unfinished_tasks,
+            "job": {"name": job[0], "seconds": int(time.time() - job[1])} if job else None,
+            "overloaded": day["flv_waiting"] > rs.QUEUE_LIMIT,
+        }
+
     def _merge_ready(self, final: bool) -> int:
         self.store.track_downloads(self.raw_dir)
         quiet_min = int(self.settings["session_end_min"])
@@ -539,57 +495,21 @@ class Manager:
             for s in ss:
                 if not final and now - max(os.path.getmtime(f) for _, f, _ in s) < quiet_min * 60:
                     continue
-                part = []
-                for st, f, title in s:
-                    q, dur, a = rv.media_info(f)
-                    if q != "?" and dur >= 1:
-                        part.append((f, dur, q, a))
-                        continue
-                    self.log(f"Bỏ đoạn hỏng/rỗng: {os.path.basename(f)}")
-                    if os.path.getsize(f) < 1e6:
-                        os.remove(f)
-                    else:
-                        (self.raw_dir / "failed").mkdir(exist_ok=True)
-                        shutil.move(f, str(self.raw_dir / "failed" / os.path.basename(f)))
-                if not part:
-                    continue
-                day = s[0][0].astimezone(VN).strftime("%Y-%m-%d")
-                live_title = next((t for *_, t in s if t.strip()), "")
-                base = f"{self.nickname(u)} - {rv.clean_name(live_title)} - {s[0][0].astimezone(VN):%d-%m-%Y %Hh%M}"
                 shorts_only = bool(self.settings.get("shorts_only", False))
-                out_dir = self.merged_dir if shorts_only else self.store.review_dir
-                out, idx = out_dir / f"{base}.mp4", 2
-                while out.exists():
-                    out, idx = out_dir / f"{base} ({idx}).mp4", idx + 1
-                t0 = time.time()
-                how, err = self._merge_file(part, out)
-                if how:
-                    secs = sum(d for _, d, _, _ in part)
-                    mins = secs / 60
-                    vid = None
-                    if shorts_only:
-                        self.store.count_video()
-                    else:
-                        vid = self.store.add_video(out, u, self.nickname(u), day, s[0][0], secs, live_title)
-                    self.log(f"✓ Gộp {out.name} ({len(part)} đoạn, {how}, {mins:.1f}p, {time.time() - t0:.0f}s)")
-                    for f, *_ in part:
-                        for x in (f, f[:-4] + ".jpg"):
-                            if os.path.exists(x):
-                                os.remove(x)
-                    self.job_queue.put((out, day, vid))
-                    merged_count += 1
-                else:
-                    self.log(f"✗ Gộp lỗi {u}: {err}")
-                    (self.raw_dir / "failed").mkdir(exist_ok=True)
-                    for f, *_ in part:
-                        if os.path.exists(f):
-                            shutil.move(f, str(self.raw_dir / "failed" / os.path.basename(f)))
+                try:
+                    merged_count += rv.merge_session(
+                        s, u, self.nickname(u), self.raw_dir, self.merged_dir if shorts_only else self.store.review_dir,
+                        self.tmp_dir, self.store, shorts_only, self.log, lambda *job: self.job_queue.put(job))
+                except rv.Interrupted:
+                    self.log("Đang ghép thì dịch vụ dừng, lần khởi động sau sẽ ghép lại.")
+                    return merged_count
         return merged_count
 
     def _worker_loop(self):
         while not self.stop_event.is_set():
             try:
                 mp4_path, day, vid = self.job_queue.get(timeout=2)
+                interrupted = False
             except queue.Empty:
                 continue
             try:
@@ -600,11 +520,12 @@ class Manager:
                     dw = float(self.settings["dance_weight"])
                     _, dur, has_audio = rv.media_info(str(mp4_path))
                     if dur >= max(min_vid * 60, clip_sec):
-                        picks = rv.find_highlights(str(mp4_path), clip_sec=clip_sec, max_clips=max_clips, dance_weight=dw)
+                        with rv.FFMPEG.run(f"Tìm đoạn hay {mp4_path.name}"):
+                            picks = rv.find_highlights(str(mp4_path), clip_sec=clip_sec, max_clips=max_clips, dance_weight=dw)
                         for idx, (st, tag) in enumerate(picks, 1):
                             short_out = self.shorts_dir / f"{mp4_path.stem}_clip{idx}.mp4"
                             t0 = time.time()
-                            ok, err = self._cut_short(mp4_path, st, clip_sec, short_out, has_audio)
+                            ok, err = rv.cut_short_9_16(mp4_path, st, clip_sec, short_out, has_audio, self.tmp_dir)
                             if ok:
                                 self.log(f"✂ Clip {idx}/{len(picks)} [{tag}] (@{int(st // 60):02d}:{int(st % 60):02d}) -> {short_out.name} ({time.time() - t0:.0f}s)")
                                 self.upload_file(short_out, day, subdir="shorts")
@@ -612,11 +533,13 @@ class Manager:
                                 self.log(f"✗ Lỗi cắt clip {idx}: {err}")
                 if vid is None:  # chế độ chỉ giữ clip ngắn
                     mp4_path.unlink(missing_ok=True)
+            except rv.Interrupted:
+                interrupted = True
             except Exception as e:
                 self.log(f"⚠ Lỗi luồng nền ({mp4_path.name}): {e!r}")
             finally:
                 # Đang tắt dịch vụ thì để nguyên, lần khởi động sau cắt lại
-                if vid is not None and not self.stop_event.is_set():
+                if vid is not None and not interrupted and not self.stop_event.is_set():
                     self.store.finish_clips(vid)
                 self.job_queue.task_done()
 
@@ -652,14 +575,15 @@ class Manager:
             od = self._fetch_onedrive_about()
             self._od_cache = (now, od)
         s_list = self.list_streamers_view()
+        day = self.day_status()
         return {
             "srec_healthy": rv.healthy(self.srec_port),
             "live_count": sum(1 for s in s_list if s["state"] == "LIVE"),
             "enabled_count": sum(1 for s in s_list if s["enabled"]),
             "total_streamers": len(s_list),
             "raw_flv_count": len(glob.glob(str(self.raw_dir / "*.flv"))),
-            "queue_size": self.job_queue.qsize(),
-            "today": self.day_status(),
+            "today": day,
+            "processing": self.processing_status(day),
             "ram_used_gb": ram_used,
             "ram_total_gb": ram_total,
             "cpu_load": load,
@@ -898,6 +822,8 @@ def api_restart_srec():
 
 @app.post("/api/merge-now", dependencies=[Depends(require_auth)])
 def api_merge_now():
+    if mgr.merge_lock.locked():
+        raise HTTPException(409, "Đang ghép rồi, xem tiến độ ở ô Hàng đợi xử lý")
     n = mgr.merge_ready(final=False)
     return {"merged": n}
 

@@ -53,7 +53,25 @@ def test_hold_reason():
     assert rs.hold_reason(15, **{**ok, "open_sessions": 5})  # phiên đang ghi được giữ chỗ
     assert "GB" in rs.hold_reason(0, **{**ok, "gb": 35})
     assert rs.hold_reason(999, 9, 999, 0, 0) == ""  # 0 = không giới hạn
-    assert "ổ đĩa" in rs.hold_reason(0, **ok, free_gb=1, min_free_gb=2)
+    assert "ổ đĩa" in rs.hold_reason(0, **ok, disk_paused=True, free_gb=1)
+
+
+def test_disk_guard_waits_for_space_and_queue():
+    g = rs.DiskGuard()
+    assert not g.update(5, 300)  # hàng đợi dài một mình thì chưa ngừng
+    assert g.update(4.9, 300)
+    assert g.update(5.5, 0)  # chưa rộng thêm đủ 1 GB
+    assert g.update(20, 51)  # hàng đợi chưa giảm
+    assert not g.update(6, 50)
+    assert rs.DiskGuard().update(7, 0, min_free_gb=8)
+
+
+def test_extra_part_of_a_session_does_not_use_another_daily_slot(store):
+    now = ts("2026-01-02T10:00:00")
+    (store.review_dir / "a.mp4").write_bytes(b"x")
+    for part in (1, 2):
+        vid = store.add_video(store.review_dir / "a.mp4", "u", "N", "2026-01-02", datetime.datetime.now(rs.VN), 1, now=now, part=part)
+    assert store.usage(now)[0] == 1 and store.get(vid)["title"].endswith("(phần 2)")
 
 
 def test_concurrency_cap_reserves_last_slots_for_high():

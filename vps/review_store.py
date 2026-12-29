@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
 PACIFIC = ZoneInfo("America/Los_Angeles")  # Quota YouTube đặt lại lúc 0:00 giờ Thái Bình Dương
 
+DISK_PAUSE_GB = 5  # dưới mức này thì tạm ngừng ghi mọi người trừ VIP
+QUEUE_LIMIT = 50  # số FLV chờ ghép được coi là quá tải
 HIGH_EXTRA_SLOTS = 2  # cố định trong rust-srec (high_priority_extra_slots)
 
 PENDING, APPROVED, UPLOADING = "pending", "approved", "uploading"
@@ -55,7 +57,7 @@ def env_limit(name: str, default: float) -> float:
 
 
 def hold_reason(videos: int, open_sessions: int, gb: float, max_videos: int, max_gb: float,
-                free_gb: float | None = None, min_free_gb: float = 0) -> str:
+                disk_paused: bool = False, free_gb: float = 0) -> str:
     """Lý do không được bắt đầu phiên ghi mới ('' = được ghi). Giới hạn <= 0 nghĩa là không giới hạn.
 
     Mỗi phiên đang ghi / chờ gộp sẽ thành 1 video nên được giữ chỗ trước; nếu không, 30 luồng
@@ -65,9 +67,24 @@ def hold_reason(videos: int, open_sessions: int, gb: float, max_videos: int, max
         return f"đủ {max_videos} video/ngày ({videos} xong, {open_sessions} đang ghi/chờ gộp)"
     if max_gb > 0 and gb >= max_gb:
         return f"đã tải {gb:.1f}/{max_gb:g} GB hôm nay"
-    if free_gb is not None and free_gb < min_free_gb:
-        return f"ổ đĩa chỉ còn trống {free_gb:.1f} GB"
+    if disk_paused:
+        return f"ổ đĩa còn trống {free_gb:.1f} GB, chờ ổ rộng hơn và hàng đợi ghép giảm"
     return ""
+
+
+class DiskGuard:
+    """Tạm ngừng khi ổ đĩa sắp đầy; chỉ ghi lại khi rộng thêm 1 GB VÀ hàng đợi ghép đã giảm, để không bật/tắt liên tục."""
+
+    def __init__(self):
+        self.paused = False
+
+    def update(self, free_gb: float, flv_waiting: int, min_free_gb: float = 0) -> bool:
+        limit = max(DISK_PAUSE_GB, min_free_gb)
+        if free_gb < limit:
+            self.paused = True
+        elif free_gb >= limit + 1 and flv_waiting <= QUEUE_LIMIT:
+            self.paused = False
+        return self.paused
 
 
 def concurrency_cap(configured: int, videos: int, open_sessions: int, recording: int, max_videos: int,
@@ -186,10 +203,15 @@ class ReviewStore:
 
     # ---------- Hàng chờ duyệt ----------
     def add_video(self, path: Path, streamer: str, nickname: str, day: str, started: datetime.datetime,
-                  duration: float, live_title: str = "", now: float | None = None) -> int:
-        """Thêm video pending và tăng bộ đếm ngày trong cùng 1 transaction."""
+                  duration: float, live_title: str = "", now: float | None = None, part: int = 1) -> int:
+        """Thêm video pending và tăng bộ đếm ngày trong cùng 1 transaction.
+
+        part > 1: phần tách thêm của cùng một phiên (khác độ phân giải), không tính thêm suất trong ngày.
+        """
         now = time.time() if now is None else now
         m = suggest_metadata(nickname, streamer, started, live_title)
+        if part > 1:
+            m["title"] = f"{m['title'][:88]} (phần {part})"
         with self.lock, self.db:
             self.db.execute("BEGIN")
             cur = self.db.execute(
@@ -198,7 +220,8 @@ class ReviewStore:
                 (path.name, streamer, nickname, day, started.timestamp(), now, duration, path.stat().st_size,
                  m["title"], m["description"], json.dumps(m["tags"], ensure_ascii=False), now),
             )
-            self._bump(vn_day(now), videos=1)
+            if part == 1:
+                self._bump(vn_day(now), videos=1)
             return cur.lastrowid
 
     @staticmethod

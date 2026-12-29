@@ -62,7 +62,7 @@ Cách tính giới hạn:
 - Phiên đang ghi hoặc chờ gộp được **giữ chỗ trước**: 15 video xong + 5 phiên đang ghi là đủ 20, không mở thêm phiên. Phiên đang ghi luôn được chạy hết, nên số GB có thể vượt mức một chút.
 - Khi suất trong ngày sắp hết, streamer `HIGH` được ghi trước. Phiên `NORMAL` đang ghi không bị cắt ngang.
 - Streamer **VIP** không bị các giới hạn trên chặn (xem bên dưới).
-- Ổ đĩa trống dưới mức `min_free_gb` (2 GB) cũng ngừng ghi phiên mới, vì video chờ duyệt nằm lại trên VPS. Nên duyệt hằng ngày.
+- Ổ đĩa trống dưới **5 GB**: tạm ngừng ghi mọi người trừ VIP, **kể cả phiên đang ghi** (phần đã ghi vẫn được ghép). Ghi lại khi trống từ 6 GB **và** còn tối đa 50 FLV chờ ghép. Ghép xong không giải phóng thêm chỗ, vì MP4 to bằng FLV; phải duyệt hoặc từ chối video.
 
 ## Cài app lên iPhone & bật thông báo
 Cần iOS 16.4 trở lên.
@@ -76,16 +76,25 @@ Cần iOS 16.4 trở lên.
 App sẽ báo khi:
 - Băng thông tháng vượt 70% và 90% hạn mức (mỗi mốc 1 lần/tháng).
 - Ổ đĩa còn dưới 5 GB, và dưới `min_free_gb` (mỗi mức tối đa 1 lần/6 giờ).
+- Hơn 50 FLV chờ ghép (tối đa 1 lần/6 giờ), hoặc một việc xử lý chạy quá 2 giờ (1 lần/việc).
 - Video đăng YouTube xong (kèm link), hết quota hoặc lỗi.
 
 Nếu lỡ bấm "Không cho phép": **Cài đặt iPhone → Thông báo → Bigo** để bật lại. Khoá gửi thông báo tự tạo ở `/opt/bigo-vps/secrets/vapid.json`; xoá file này thì mọi thiết bị phải bật lại thông báo.
+
+## Ghép video & hàng đợi
+- Các đoạn FLV được ghép bằng `-c copy` (không encode lại), chỉ mất thời gian chép file.
+- Phiên có nhiều độ phân giải (vd lúc PK) được tách thành **mỗi độ phân giải 1 video**, tên có `[360x640]`, tiêu đề có "(phần 2)". Cả phiên chỉ tính 1 suất trong giới hạn ngày.
+- Chỉ encode lại khi ghép copy bị lỗi. Encode và cắt clip chạy ưu tiên thấp, 1 luồng CPU; toàn hệ thống chỉ có 1 ffmpeg chạy cùng lúc. Có phiên cần ghép thì việc cắt clip tự tạm dừng rồi chạy tiếp.
+- Ghép cần chỗ trống bằng dung lượng cả phiên. Thiếu chỗ thì phiên nằm lại hàng đợi (có ghi trong Nhật ký) cho tới khi bạn duyệt/từ chối bớt video.
+- Tab **Tổng quan** hiện số FLV chờ ghép, việc đang chạy và thời gian chạy.
+- Đoạn không ghép được nằm ở `data/raw/failed/`. Muốn thử lại thì chuyển về `data/raw/`.
 
 ## Streamer VIP (luôn ghi)
 Ở tab **Streamers**, đổi cột **Ưu tiên** của ID sang **⭐ VIP**. Khi đó:
 - Vẫn ghi dù đã đủ 20 video, 35 GB hay ổ đĩa sắp đầy (video VIP vẫn được tính vào tổng trong ngày).
 - Luôn có 2 luồng ghi trống chỉ dành cho VIP, nên chỉ nên đặt **tối đa 2 VIP**.
 - Dò live mỗi 15 giây thay vì 60 giây.
-- Khi VIP đang live mà ổ đĩa dưới mức `min_free_gb`, hoặc VIP chưa ghi được vì hết luồng, phiên của người khác bị **cắt ngang**. Phần đã ghi của họ vẫn được gộp thành video.
+- Khi ổ đĩa dưới 5 GB, hoặc VIP đang live mà chưa ghi được vì hết luồng, phiên của người khác bị **cắt ngang**. Phần đã ghi của họ vẫn được gộp thành video.
 
 Không phần mềm nào bảo đảm 100%: vẫn mất vài giây đầu trước khi dò thấy live, và không ghi được khi VPS mất mạng, ổ đĩa đầy hẳn, Bigo lỗi hoặc phòng đặt mật khẩu. Công cụ không tự xoá video chờ duyệt để lấy chỗ, nên hãy duyệt hằng ngày.
 

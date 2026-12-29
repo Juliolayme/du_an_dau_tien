@@ -21,9 +21,9 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -67,6 +67,254 @@ def clean_name(s: str | None, n: int = 80) -> str:
     return s[:n].strip(" .") or "khong tieu de"
 
 
+class Interrupted(Exception):
+    """ffmpeg bị tín hiệu dừng (dịch vụ đang tắt/khởi động lại): giữ nguyên file để lần sau làm lại."""
+
+
+class FfmpegSlot:
+    """Chỉ cho 1 ffmpeg chạy cùng lúc trong cả tiến trình.
+
+    Việc ghép (urgent) được làm ngay: ffmpeg cắt clip/tìm đoạn hay đang chạy bị tạm dừng (SIGSTOP) rồi chạy tiếp.
+    """
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.urgent: tuple[str, float] | None = None  # (tên việc, thời điểm bắt đầu)
+        self.normal: tuple[str, float] | None = None
+        self.urgent_waiting = 0
+        self.normal_thread = self.proc = None
+
+    @property
+    def job(self) -> tuple[str, float] | None:
+        return self.urgent or self.normal
+
+    def _signal(self, sig):
+        if self.proc:
+            self.proc.send_signal(sig)
+
+    @contextmanager
+    def run(self, label: str, urgent: bool = False):
+        with self.cond:
+            if urgent:
+                self.urgent_waiting += 1
+                try:
+                    self.cond.wait_for(lambda: not self.urgent)
+                finally:
+                    self.urgent_waiting -= 1
+                self.urgent = (label, time.time())
+                self._signal(signal.SIGSTOP)
+            else:
+                self.cond.wait_for(lambda: not self.job and not self.urgent_waiting)
+                self.normal, self.normal_thread = (label, time.time()), threading.get_ident()
+        try:
+            yield
+        finally:
+            with self.cond:
+                if urgent:
+                    self.urgent = None
+                    self._signal(signal.SIGCONT)
+                else:
+                    self.normal = self.normal_thread = self.proc = None
+                self.cond.notify_all()
+
+    def popen(self, cmd: list[str], **kw) -> subprocess.Popen:
+        with self.cond:
+            if self.normal_thread != threading.get_ident():
+                return subprocess.Popen(cmd, **kw)
+            self.cond.wait_for(lambda: not self.urgent)
+            self.proc = subprocess.Popen(cmd, **kw)
+            return self.proc
+
+
+FFMPEG = FfmpegSlot()
+# Việc nặng CPU nhường cho phần ghi hình đang chạy
+LOW_PRIO = [*(["nice", "-n", "19"] if shutil.which("nice") else []),
+            *(["ionice", "-c", "2", "-n", "7"] if shutil.which("ionice") else [])]
+X264 = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-threads", "1"]
+
+
+def _run_ffmpeg(args: list[str], low: bool) -> tuple[bool, str]:
+    p = FFMPEG.popen([*(LOW_PRIO if low else []), "ffmpeg", "-nostdin", "-v", "error", "-y", *args],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    err = p.communicate()[1]
+    if p.returncode in (255, -signal.SIGTERM, -signal.SIGINT):
+        raise Interrupted()
+    return p.returncode == 0, err[-400:]
+
+
+def segment_info(f: str) -> dict | None:
+    """Thông tin 1 đoạn .flv; key giống nhau thì ghép "-c copy" được. None = đoạn hỏng/rỗng.
+
+    fps không nằm trong key: MP4 cho phép fps thay đổi giữa chừng nên khác fps vẫn ghép copy được.
+    """
+    p = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,width,height,sample_rate,channels:format=duration", "-of", "json", f],
+        capture_output=True, text=True,
+    )
+    try:
+        j = json.loads(p.stdout)
+        ss = [x for x in j["streams"] if x.get("codec_type") in ("video", "audio")]
+        v = next(x for x in ss if x["codec_type"] == "video")
+        dur = float(j["format"].get("duration") or 0)
+        if dur < 1 or not v.get("width"):
+            return None
+        # Thứ tự luồng cũng phải giống vì concat demuxer ghép theo số thứ tự
+        key = tuple((x["codec_name"], x.get("width"), x.get("height"), x.get("sample_rate"), x.get("channels")) for x in ss)
+        return {"file": f, "dur": dur, "key": key, "codec": v["codec_name"], "res": f'{v["width"]}x{v["height"]}'}
+    except (ValueError, KeyError, StopIteration):
+        return None
+
+
+def group_segments(segs: list[dict]) -> list[list[dict]]:
+    """Chia các đoạn theo độ phân giải/codec, giữ thứ tự thời gian trong nhóm; nhóm dài nhất đứng đầu."""
+    groups: dict[tuple, list[dict]] = {}
+    for x in segs:
+        groups.setdefault(x["key"], []).append(x)
+    return sorted(groups.values(), key=lambda g: -sum(x["dur"] for x in g))
+
+
+def merge_group(group: list[dict], out: Path, tmp_dir: Path, name: str) -> tuple[str | None, str]:
+    """Ghép các đoạn cùng định dạng bằng "-c copy"; chỉ encode lại nếu copy lỗi."""
+    tmp, lst = tmp_dir / "merging.mp4", tmp_dir / "list.txt"
+    lst.write_text("".join("file '" + os.path.abspath(x["file"]).replace("'", "'\\''") + "'\n" for x in group), encoding="utf-8")
+    src = ["-f", "concat", "-safe", "0", "-i", str(lst)]
+    label = f"{name} ({len(group)} đoạn)"
+    try:
+        with FFMPEG.run(f"Ghép {label}", urgent=True):
+            ok, err = _run_ffmpeg([
+                *src, "-c", "copy", *(["-tag:v", "hvc1"] if group[0]["codec"] == "hevc" else []),
+                "-movflags", "+faststart", str(tmp)], low=False)
+        how = "giữ nguyên"
+        if not ok:
+            how = "encode lại"
+            with FFMPEG.run(f"Encode lại {label}", urgent=True):
+                ok, err = _run_ffmpeg([
+                    "-threads", "1", *src, *X264, "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart", str(tmp)], low=True)
+        if not ok:
+            return None, err
+        shutil.move(str(tmp), str(out))
+        return how, ""
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def cut_short_9_16(src: Path, start_sec: float, clip_sec: int, out_path: Path, has_audio: bool, tmp_dir: Path) -> tuple[bool, str]:
+    tmp = tmp_dir / "short.mp4"
+    vf = (
+        "[0:v]split=2[bg][fg];"
+        # Làm mờ ở cỡ nhỏ rồi phóng to: nhìn như nhau mà nhẹ CPU hơn nhiều
+        "[bg]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=5:5,scale=720:1280[bg2];"
+        "[fg]scale=720:1280:force_original_aspect_ratio=decrease[fg2];"
+        "[bg2][fg2]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[v]"
+    )
+    try:
+        with FFMPEG.run(f"Cắt {out_path.name}"):
+            ok, err = _run_ffmpeg([
+                "-filter_complex_threads", "1", "-threads", "1", "-ss", str(start_sec), "-i", str(src), "-t", str(clip_sec),
+                "-filter_complex", vf, "-map", "[v]",
+                *(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"] if has_audio else ["-an"]),
+                *X264, "-movflags", "+faststart", str(tmp)], low=True)
+        if ok:
+            shutil.move(str(tmp), str(out_path))
+        return ok, err
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def waiting_flv(sessions: dict, quiet_min: float) -> tuple[int, int]:
+    """(số file .flv, số phiên) đã live xong và đang chờ ghép."""
+    files = n = 0
+    for ss in sessions.values():
+        for s in ss:
+            try:
+                last = max(os.path.getmtime(f) for _, f, _ in s)
+            except FileNotFoundError:
+                continue
+            if time.time() - last >= quiet_min * 60:
+                files, n = files + len(s), n + 1
+    return files, n
+
+
+_no_space_logged: set[str] = set()  # chỉ báo thiếu chỗ 1 lần cho mỗi phiên
+
+
+def merge_session(session, u: str, nick: str, raw_dir: Path, out_dir: Path, tmp_dir: Path, store, shorts_only: bool,
+                  log, on_done) -> bool:
+    """Ghép 1 phiên live thành 1 MP4, hoặc mỗi độ phân giải 1 MP4. on_done(out, day, vid) cho từng file xong.
+
+    Trả về False nếu chưa ghép được gì; Interrupted được ném ra ngoài và file .flv còn nguyên.
+    """
+    failed, segs = raw_dir / "failed", []
+
+    def to_failed(f: str):
+        failed.mkdir(exist_ok=True)
+        if os.path.exists(f):
+            shutil.move(f, str(failed / os.path.basename(f)))
+
+    # MP4 mới nằm cạnh .flv cũ cho tới khi ghép xong cả phiên. Thiếu chỗ thì để lại hàng đợi, đừng để ffmpeg lỗi giữa chừng
+    need = sum(os.path.getsize(f) for _, f, _ in session) * 1.02 + 3e8
+    if shutil.disk_usage(tmp_dir).free < need:
+        if session[0][1] not in _no_space_logged:
+            _no_space_logged.add(session[0][1])
+            log(f"⏳ Chưa ghép phiên của {u}: cần trống {need / 1e9:.1f} GB. Hãy duyệt/từ chối bớt video.")
+        return False
+    _no_space_logged.discard(session[0][1])
+
+    for _, f, _ in session:
+        x = segment_info(f)
+        if x:
+            segs.append(x)
+            continue
+        log(f"Bỏ đoạn hỏng/rỗng: {os.path.basename(f)}")
+        if os.path.getsize(f) < 1e6:
+            os.remove(f)
+        else:
+            to_failed(f)
+    if not segs:
+        return False
+    groups = group_segments(segs)
+    started = session[0][0]
+    live_title = next((t for *_, t in session if t.strip()), "")
+    local = started.astimezone(VN)
+    base = f"{nick} - {clean_name(live_title)} - {local:%d-%m-%Y %Hh%M}"
+    # Ghép hết các nhóm rồi mới lưu và xoá .flv: nếu dịch vụ dừng giữa chừng thì cả phiên còn nguyên để ghép lại
+    ready = []
+    for n, g in enumerate(groups):
+        name = base if len(groups) == 1 else f"{base} [{g[0]['res']}]"
+        t0, part = time.time(), tmp_dir / f"part{n}.mp4"
+        try:
+            how, err = merge_group(g, part, tmp_dir, name)
+        except Interrupted:
+            for x in tmp_dir.glob("part*.mp4"):
+                x.unlink()
+            raise
+        if how:
+            ready.append((g, part, name, how, time.time() - t0))
+            continue
+        log(f"✗ Gộp lỗi {u}: {err}")
+        for x in g:
+            to_failed(x["file"])
+    for n, (g, part, name, how, took) in enumerate(ready, 1):
+        out, i = out_dir / f"{name}.mp4", 2
+        while out.exists():
+            out, i = out_dir / f"{name} ({i}).mp4", i + 1
+        shutil.move(str(part), str(out))
+        secs, vid = sum(x["dur"] for x in g), None
+        if not shorts_only:
+            vid = store.add_video(out, u, nick, f"{local:%Y-%m-%d}", started, secs, live_title, part=n)
+        elif n == 1:
+            store.count_video()
+        for x in g:
+            for f in (x["file"], x["file"][:-4] + ".jpg"):
+                if os.path.exists(f):
+                    os.remove(f)
+        log(f"✓ Gộp {out.name} ({len(g)} đoạn, {how}, {secs / 60:.1f}p, {took:.0f}s)")
+        on_done(out, f"{local:%Y-%m-%d}", vid)
+    return bool(ready)
+
+
 def media_info(f: str) -> tuple[str, float, bool]:
     p = subprocess.run(
         [
@@ -101,8 +349,8 @@ def _norm_series(vals: list[float]) -> list[float]:
 
 def _audio_rms_per_sec(mp4_path: str) -> list[float]:
     rms = []
-    p = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", mp4_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"],
+    p = FFMPEG.popen(
+        [*LOW_PRIO, "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", mp4_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     chunk_bytes = 8000 * 2
@@ -122,8 +370,8 @@ def _audio_rms_per_sec(mp4_path: str) -> list[float]:
 
 def _motion_per_sec(mp4_path: str) -> list[float]:
     motion = []
-    p = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", mp4_path, "-an", "-vf", "fps=1,scale=64:64,format=gray", "-f", "rawvideo", "pipe:1"],
+    p = FFMPEG.popen(
+        [*LOW_PRIO, "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", mp4_path, "-an", "-vf", "fps=1,scale=64:64,format=gray", "-f", "rawvideo", "pipe:1"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     frame_bytes = 64 * 64
@@ -200,8 +448,10 @@ class VPSPipeline:
         self.raw_dir = self.work_dir / "raw"
         self.merged_dir = self.work_dir / "merged"
         self.shorts_dir = self.work_dir / "shorts"
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="bigo_vps_"))
-        for d in (self.raw_dir, self.merged_dir, self.shorts_dir):
+        self.tmp_dir = self.work_dir / "tmp"  # cùng ổ với review/ để đổi chỗ file tức thì
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        self.disk = rs.DiskGuard()
+        for d in (self.raw_dir, self.merged_dir, self.shorts_dir, self.tmp_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         self.nick_file = self.work_dir / "nicknames.json"
@@ -236,17 +486,6 @@ class VPSPipeline:
         val = self.nicks.get(u.lower())
         return clean_name(val, 50) if val else u
 
-    def out_name(self, u: str, title: str, st: datetime.datetime) -> tuple[Path, str]:
-        day = st.astimezone(VN).strftime("%Y-%m-%d")
-        base = f"{self.nickname(u)} - {clean_name(title)} - {st.astimezone(VN):%d-%m-%Y %Hh%M}"
-        out_dir = self.merged_dir if self.args.shorts_only else self.store.review_dir
-        out = out_dir / f"{base}.mp4"
-        i = 2
-        while out.exists():
-            out = out_dir / f"{base} ({i}).mp4"
-            i += 1
-        return out, day
-
     def sessions_by_user(self):
         segs = {}
         for f in glob.glob(str(self.raw_dir / "*.flv")):
@@ -270,64 +509,6 @@ class VPSPipeline:
             res[u] = ss
         return res
 
-    def merge_file(self, part, out: Path) -> tuple[str | None, str]:
-        tmp = self.tmp_dir / "merging.mp4"
-        w, h = 540, 900
-        run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)
-        if len({q for _, _, q, _ in part}) == 1:
-            lst = self.tmp_dir / "list.txt"
-            lst.write_text("".join("file '" + f.replace("'", "'\\''") + "'\n" for f, *_ in part), encoding="utf-8")
-            p = run([
-                "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-                "-c", "copy", *(["-tag:v", "hvc1"] if part[0][2].startswith("hevc") else []),
-                "-movflags", "+faststart", str(tmp),
-            ])
-            if p.returncode == 0:
-                shutil.move(str(tmp), str(out))
-                return "giữ nguyên", ""
-        n, audio = len(part), all(a for *_, a in part)
-        fc = "".join(
-            f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}];"
-            for i in range(n)
-        )
-        if audio:
-            fc += "".join(f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}];" for i in range(n))
-            fc += "".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"
-            maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
-        else:
-            fc += "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
-            maps = ["-map", "[v]"]
-        p = run([
-            "ffmpeg", "-v", "error", "-y", *sum([["-i", f] for f, *_ in part], []),
-            "-filter_complex", fc, *maps, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-            "-threads", "2", "-movflags", "+faststart", str(tmp),
-        ])
-        if p.returncode == 0:
-            shutil.move(str(tmp), str(out))
-            return "encode lại", ""
-        return None, p.stderr[-400:]
-
-    def cut_short_9_16(self, src: Path, start_sec: float, clip_sec: int, out_path: Path, has_audio: bool) -> tuple[bool, str]:
-        tmp = self.tmp_dir / f"short_{threading.get_ident()}.mp4"
-        vf = (
-            "[0:v]split=2[bg][fg];"
-            "[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=20:5[bg2];"
-            "[fg]scale=720:1280:force_original_aspect_ratio=decrease[fg2];"
-            "[bg2][fg2]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[v]"
-        )
-        cmd = [
-            "ffmpeg", "-v", "error", "-y", "-ss", str(start_sec), "-i", str(src), "-t", str(clip_sec),
-            "-filter_complex", vf, "-map", "[v]",
-            *(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"] if has_audio else ["-an"]),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2", "-movflags", "+faststart", str(tmp),
-        ]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        if p.returncode == 0 and tmp.exists():
-            shutil.move(str(tmp), str(out_path))
-            return True, ""
-        return False, p.stderr[-300:]
-
     def upload_file(self, local_path: Path, day: str, subdir: str = "") -> bool:
         if not self.args.remote or not local_path.exists():
             return False
@@ -348,20 +529,22 @@ class VPSPipeline:
     def _worker_loop(self):
         while True:
             mp4_path, day, vid = self.job_queue.get()
+            interrupted = False
             try:
                 if not self.args.no_shorts and mp4_path.exists():
                     _, dur, has_audio = media_info(str(mp4_path))
                     if dur >= max(self.args.min_video_min * 60, self.args.clip_sec):
-                        picks = find_highlights(
-                            str(mp4_path),
-                            clip_sec=self.args.clip_sec,
-                            max_clips=self.args.max_clips,
-                            dance_weight=self.args.dance_weight,
-                        )
+                        with FFMPEG.run(f"Tìm đoạn hay {mp4_path.name}"):
+                            picks = find_highlights(
+                                str(mp4_path),
+                                clip_sec=self.args.clip_sec,
+                                max_clips=self.args.max_clips,
+                                dance_weight=self.args.dance_weight,
+                            )
                         for idx, (st, tag) in enumerate(picks, 1):
                             short_out = self.shorts_dir / f"{mp4_path.stem}_clip{idx}.mp4"
                             t0 = time.time()
-                            ok, err = self.cut_short_9_16(mp4_path, st, self.args.clip_sec, short_out, has_audio)
+                            ok, err = cut_short_9_16(mp4_path, st, self.args.clip_sec, short_out, has_audio, self.tmp_dir)
                             if ok:
                                 print(
                                     f"    ✂ clip {idx}/{len(picks)} [{tag}] (@{int(st // 60):02d}:{int(st % 60):02d}) -> {short_out.name} ({time.time() - t0:.0f}s)",
@@ -372,10 +555,12 @@ class VPSPipeline:
                                 print(f"    ✗ lỗi cắt clip {idx}: {err}", flush=True)
                 if vid is None:  # chế độ chỉ giữ clip ngắn
                     mp4_path.unlink(missing_ok=True)
+            except Interrupted:
+                interrupted = True
             except Exception as e:
                 print(f"    ⚠ lỗi luồng nền ({mp4_path.name}): {e!r}", flush=True)
             finally:
-                if vid is not None:
+                if vid is not None and not interrupted:
                     self.store.finish_clips(vid)
                 self.job_queue.task_done()
 
@@ -383,10 +568,12 @@ class VPSPipeline:
         """(lý do ngừng bắt đầu phiên mới hoặc '', số luồng ghi tối đa hiện tại)."""
         self.store.track_downloads(self.raw_dir)
         videos, size = self.store.usage()
-        n_open = sum(len(ss) for ss in self.sessions_by_user().values())
+        sessions = self.sessions_by_user()
+        n_open = sum(len(ss) for ss in sessions.values())
         cap = rs.concurrency_cap(self.args.max_concurrent, videos, n_open, len(recording_names(self.raw_dir)), self.max_videos)
         free = shutil.disk_usage(self.work_dir).free / 1e9
-        return rs.hold_reason(videos, n_open, size / 1e9, self.max_videos, self.max_gb, free, self.args.min_free_gb), cap
+        paused = self.disk.update(free, waiting_flv(sessions, self.args.session_end_min)[0], self.args.min_free_gb)
+        return rs.hold_reason(videos, n_open, size / 1e9, self.max_videos, self.max_gb, paused, free), cap
 
     def merge_ready(self, final: bool = False):
         now = time.time()
@@ -395,46 +582,14 @@ class VPSPipeline:
             for s in ss:
                 if not final and now - max(os.path.getmtime(f) for _, f, _ in s) < self.args.session_end_min * 60:
                     continue
-                part = []
-                for st, f, title in s:
-                    q, dur, a = media_info(f)
-                    if q != "?" and dur >= 1:
-                        part.append((f, dur, q, a))
-                        continue
-                    print(f"  bỏ đoạn hỏng/rỗng: {os.path.basename(f)}", flush=True)
-                    if os.path.getsize(f) < 1e6:
-                        os.remove(f)
-                    else:
-                        failed = self.raw_dir / "failed"
-                        failed.mkdir(exist_ok=True)
-                        shutil.move(f, str(failed / os.path.basename(f)))
-                if not part:
-                    continue
-                live_title = next((t for *_, t in s if t.strip()), "")
-                out, day = self.out_name(u, live_title, s[0][0])
-                t0 = time.time()
-                how, err = self.merge_file(part, out)
-                if how:
-                    secs = sum(d for _, d, _, _ in part)
-                    mins = secs / 60
-                    vid = None
-                    if self.args.shorts_only:
-                        self.store.count_video()
-                    else:
-                        vid = self.store.add_video(out, u, self.nickname(u), day, s[0][0], secs, live_title)
-                    print(f"  ✓ {out.name} ({len(part)} đoạn, {how}, {mins:.1f}p, {time.time() - t0:.0f}s)", flush=True)
-                    for f, *_ in part:
-                        for x in (f, f[:-4] + ".jpg"):
-                            if os.path.exists(x):
-                                os.remove(x)
-                    self.job_queue.put((out, day, vid))
-                else:
-                    print(f"  ✗ gộp lỗi {u}: {err}", flush=True)
-                    failed = self.raw_dir / "failed"
-                    failed.mkdir(exist_ok=True)
-                    for f, *_ in part:
-                        if os.path.exists(f):
-                            shutil.move(f, str(failed / os.path.basename(f)))
+                try:
+                    merge_session(
+                        s, u, self.nickname(u), self.raw_dir,
+                        self.merged_dir if self.args.shorts_only else self.store.review_dir, self.tmp_dir, self.store,
+                        self.args.shorts_only, lambda m: print(f"  {m}", flush=True),
+                        lambda *job: self.job_queue.put(job))
+                except Interrupted:
+                    return
 
 
 def api(method: str, path: str, port: int, **kw):
@@ -628,7 +783,8 @@ def main():
             ids = load_usernames(usernames_file)
             if ids:
                 sync_streamers({u: (True, "HIGH") for u in ids}, args.port, hold=bool(hold),
-                               recording=recording_names(pipe.raw_dir))
+                               # Ổ đĩa sắp đầy thì cắt cả phiên đang ghi
+                               recording=set() if pipe.disk.paused else recording_names(pipe.raw_dir))
                 if not hold:
                     print(f"[VPS] Đang theo dõi {len(ids)} streamer (đích: {args.remote or pipe.merged_dir}).", flush=True)
                 last_mtime = mtime

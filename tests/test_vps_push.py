@@ -23,9 +23,10 @@ class Env:
     def __init__(self, tmp_path):
         self.store = push.PushStore(tmp_path / "push.db")
         self.percent, self.month, self.free, self.min_free = 10, "2026-01", 50, 2
+        self.waiting, self.job = 0, None
         self.codes, self.sent, self.logs = {}, [], []
         self.n = push.Notifier(self.store, tmp_path / "vapid.json", "https://x.example",
-                               lambda: (self.percent, self.month, self.free, self.min_free), self.logs.append, self.send)
+                               lambda: (self.percent, self.month, self.free, self.min_free, self.waiting, self.job), self.logs.append, self.send)
         self.n._vapid = {"private_key": "x", "public_key": "y"}
 
     def send(self, sub, payload, _vapid, _subject):
@@ -112,6 +113,25 @@ def test_alert_not_consumed_until_a_device_receives_it(env):
     env.codes.clear()
     env.store.subscribe(EP, P256, AUTH)
     assert len(env.check(2)) == 1
+
+
+def test_long_queue_alerts_over_50_once_per_6_hours(env):
+    env.waiting = 50
+    assert env.check(0) == []
+    env.waiting = 51
+    assert "Hàng đợi" in env.check(1)[0]
+    env.waiting = 292
+    assert env.check(5 * H) == []
+    assert len(env.check(6 * H + 1)) == 1
+
+
+def test_slow_job_alerts_once_per_job(env):
+    env.job = ("Ghép a.mp4", 1000)
+    assert env.check(1000 + 2 * H) == []
+    assert "2 giờ" in env.check(1001 + 2 * H)[0] and env.sent[0]["body"] == "Ghép a.mp4"
+    assert env.check(1000 + 20 * H) == []
+    env.job = ("Ghép b.mp4", 1000 + 20 * H)
+    assert len(env.check(1000 + 23 * H)) == 1
 
 
 # ---------- Subscription ----------
