@@ -1,10 +1,13 @@
-"""Ghi hình danh sách streamer Bigo Live cố định bằng rust-srec (dùng cho GitHub Actions / Linux).
+"""Ghi hình & gộp video Bigo Live cho GitHub Actions (hỗ trợ tách 2 job: --mode record và --mode merge).
 
-Đọc danh sách ID từ `usernames.txt` (hoặc `--usernames`), khởi chạy `rust-srec`,
-tự gộp các phiên live đã kết thúc thành MP4 `<nickname> - <tiêu đề> - <ngày giờ VN>.mp4`,
-và khi kết thúc thì dừng `rust-srec`, gộp nốt `.flv` còn lại rồi nén thành các file `.zip`.
+- `--mode record`: chỉ chạy `rust-srec` ghi `.flv` vào `<save-dir>/raw`, dừng sạch khi hết giờ / đầy ổ.
+- `--mode merge`: gộp song song các `.flv` trong `<save-dir>/raw` thành `<nickname> - <tiêu đề> - <ngày giờ VN>.mp4`
+  (gom phiên bằng `start_time + duration` từ ffprobe nên không phụ thuộc `mtime` khi chuyển qua Artifact;
+  cùng chất lượng dùng `-c copy` tức thì, khác độ phân giải dùng `-preset ultrafast` song song nhiều luồng).
+- `--mode all`: chạy gộp cả hai trong 1 bước.
 """
 import argparse
+import concurrent.futures
 import datetime
 import glob
 import json
@@ -13,8 +16,8 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -30,7 +33,7 @@ STOP_REQUESTED = False
 def _on_signal(signum, _frame):
     global STOP_REQUESTED
     STOP_REQUESTED = True
-    print(f"\nNhận tín hiệu dừng ({signum}), sẽ dừng ghi và gộp video...", flush=True)
+    print(f"\nNhận tín hiệu dừng ({signum}), đang dừng ghi...", flush=True)
 
 
 def load_usernames(usernames_arg: str, usernames_file: Path) -> list[str]:
@@ -61,17 +64,11 @@ def load_usernames(usernames_arg: str, usernames_file: Path) -> list[str]:
 def media_info(f: str) -> tuple[str, float, bool]:
     p = subprocess.run(
         [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,codec_name,width,height:format=duration",
-            "-of",
-            "json",
-            f,
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,width,height:format=duration",
+            "-of", "json", f,
         ],
-        capture_output=True,
-        text=True,
+        capture_output=True, text=True,
     )
     try:
         j = json.loads(p.stdout)
@@ -99,14 +96,17 @@ class Merger:
         gap_sec: int = 120,
         merge_size: tuple[int, int] = (540, 900),
         delete_raw: bool = True,
+        workers: int = 4,
     ):
         self.save_dir = save_dir
         self.raw_dir = save_dir / "raw"
         self.gap_sec = gap_sec
         self.merge_size = merge_size
         self.delete_raw = delete_raw
+        self.workers = max(1, workers)
         self.tmp_dir = Path(tempfile.mkdtemp(prefix="bigo_merge_"))
         self.nick_file = save_dir / "nicknames.json"
+        self._lock = threading.Lock()
         self.nicks = (
             json.loads(self.nick_file.read_text(encoding="utf-8"))
             if self.nick_file.exists()
@@ -117,14 +117,18 @@ class Merger:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def remember_nick(self, u: str, nick: str):
-        if nick and self.nicks.get(u.lower()) != nick:
-            self.nicks[u.lower()] = nick
-            self.nick_file.write_text(
-                json.dumps(self.nicks, ensure_ascii=False), encoding="utf-8"
-            )
+        with self._lock:
+            if nick and self.nicks.get(u.lower()) != nick:
+                self.nicks[u.lower()] = nick
+                self.nick_file.write_text(
+                    json.dumps(self.nicks, ensure_ascii=False), encoding="utf-8"
+                )
 
     def nickname(self, u: str) -> str:
-        if u.lower() not in self.nicks:
+        k = u.lower()
+        with self._lock:
+            cached = self.nicks.get(k)
+        if cached is None:
             try:
                 r = requests.get(
                     "https://ta.bigo.tv/official_website/OUserCenter/getUserInfoStudio",
@@ -133,73 +137,88 @@ class Merger:
                     timeout=10,
                 )
                 nick = ((r.json().get("data") or {}).get("nickname") or "").strip()
-                self.remember_nick(u, nick)
+                if nick:
+                    self.remember_nick(u, nick)
+                    cached = nick
             except Exception:
                 pass
-        val = self.nicks.get(u.lower())
-        return clean_name(val, 50) if val else u
+        return clean_name(cached, 50) if cached else u
 
     def out_name(self, u: str, title: str, st: datetime.datetime) -> Path:
         base = f"{self.nickname(u)} - {clean_name(title)} - {st.astimezone(VN):%d-%m-%Y %Hh%M}"
-        out = self.save_dir / f"{base}.mp4"
-        i = 2
-        while out.exists():
-            out = self.save_dir / f"{base} ({i}).mp4"
-            i += 1
+        with self._lock:
+            out = self.save_dir / f"{base}.mp4"
+            i = 2
+            while out.exists():
+                out = self.save_dir / f"{base} ({i}).mp4"
+                i += 1
+            out.touch()  # giữ chỗ tên file khi nhiều luồng gộp song song
         return out
 
-    def sessions_by_user(self):
+    def sessions_by_user(self, use_duration: bool = True):
+        """Gom các đoạn .flv thành từng phiên live.
+        Khi `use_duration=True`, tính thời điểm kết thúc bằng `start_time + ffprobe_duration`
+        nên hoạt động chính xác ngay cả sau khi chuyển `.flv` qua GitHub Actions Artifact (bị reset mtime)."""
+        raw_files = sorted(glob.glob(str(self.raw_dir / "*.flv")))
+        info_map = {}
+        if use_duration and raw_files:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as ex:
+                for f, info in zip(raw_files, ex.map(media_info, raw_files)):
+                    info_map[f] = info
+
         segs = {}
-        for f in glob.glob(str(self.raw_dir / "*.flv")):
+        for f in raw_files:
             m = SEG.match(os.path.basename(f))
-            if m:
-                segs.setdefault(m.group(1).lower(), []).append(
-                    (datetime.datetime.strptime(m.group(2), "%Y%m%d-%H%M%S"), f, m.group(3))
-                )
+            if not m:
+                continue
+            st = datetime.datetime.strptime(m.group(2), "%Y%m%d-%H%M%S")
+            segs.setdefault(m.group(1).lower(), []).append((st, f, m.group(3)))
+
         res = {}
         for u, items in segs.items():
-            ss, end = [], None
+            ss, end_ts = [], None
             for st, f, title in sorted(items):
-                if end is None or st.timestamp() - end > self.gap_sec:
+                info = info_map.get(f) if use_duration else None
+                dur = info[1] if info else 0.0
+                if end_ts is None or st.timestamp() - end_ts > self.gap_sec:
                     ss.append([])
-                ss[-1].append((st, f, title))
-                end = max(end or 0, os.path.getmtime(f))
+                ss[-1].append((st, f, title, info))
+                seg_end = (st.timestamp() + dur) if (use_duration and dur > 0) else os.path.getmtime(f)
+                end_ts = max(end_ts or 0.0, seg_end)
             res[u] = ss
         return res
 
     def merge_file(self, part, out: Path) -> tuple[str | None, str]:
-        tmp = self.tmp_dir / "merging.mp4"
+        tid = threading.get_ident()
+        tmp = self.tmp_dir / f"merging_{tid}.mp4"
         w, h = self.merge_size
         run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)
+
+        # Trường hợp 1: cùng codec & độ phân giải -> nối thẳng -c copy (nhanh nhất, < 1 giây)
         if len({q for _, _, q, _ in part}) == 1:
-            lst = self.tmp_dir / "list.txt"
-            lst.write_text(
-                "".join("file '" + f.replace("'", "'\\''") + "'\n" for f, *_ in part),
-                encoding="utf-8",
-            )
-            p = run(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(lst),
-                    "-c",
-                    "copy",
+            if len(part) == 1:
+                cmd = [
+                    "ffmpeg", "-v", "error", "-y", "-i", part[0][0], "-c", "copy",
                     *(["-tag:v", "hvc1"] if part[0][2].startswith("hevc") else []),
-                    "-movflags",
-                    "+faststart",
-                    str(tmp),
+                    "-movflags", "+faststart", str(tmp),
                 ]
-            )
+            else:
+                lst = self.tmp_dir / f"list_{tid}.txt"
+                lst.write_text(
+                    "".join("file '" + f.replace("'", "'\\''") + "'\n" for f, *_ in part),
+                    encoding="utf-8",
+                )
+                cmd = [
+                    "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                    "-c", "copy", *(["-tag:v", "hvc1"] if part[0][2].startswith("hevc") else []),
+                    "-movflags", "+faststart", str(tmp),
+                ]
+            p = run(cmd)
             if p.returncode == 0:
                 shutil.move(str(tmp), str(out))
                 return "giữ nguyên", ""
+
+        # Trường hợp 2: khác độ phân giải/codec -> encode lại với preset ultrafast cho nhanh
         n = len(part)
         audio = all(a for *_, a in part)
         fc = "".join(
@@ -208,85 +227,96 @@ class Merger:
             for i in range(n)
         )
         if audio:
-            fc += "".join(
-                f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}];"
-                for i in range(n)
-            )
+            fc += "".join(f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}];" for i in range(n))
             fc += "".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"
             maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
         else:
             fc += "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
             maps = ["-map", "[v]"]
-        p = run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-y",
-                *sum([["-i", f] for f, *_ in part], []),
-                "-filter_complex",
-                fc,
-                *maps,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "22",
-                "-movflags",
-                "+faststart",
-                str(tmp),
-            ]
-        )
+        p = run([
+            "ffmpeg", "-v", "error", "-y",
+            *sum([["-i", f] for f, *_ in part], []),
+            "-filter_complex", fc, *maps,
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+            "-threads", "2", "-movflags", "+faststart", str(tmp),
+        ])
         if p.returncode == 0:
             shutil.move(str(tmp), str(out))
-            return "encode lại", ""
+            return "encode nhanh", ""
         return None, p.stderr[-400:]
 
-    def merge_ready(self, final: bool = False, quiet_min: int = 5) -> dict[str, float]:
-        done, now = {}, time.time()
-        for u, ss in sorted(self.sessions_by_user().items()):
-            for s in ss:
-                if not final and now - max(os.path.getmtime(f) for _, f, _ in s) < quiet_min * 60:
-                    continue
-                part = []
-                for st, f, title in s:
-                    q, dur, a = media_info(f)
-                    if q != "?" and dur >= 1:
-                        part.append((f, dur, q, a))
-                        continue
-                    print(f"  bỏ đoạn hỏng/rỗng: {os.path.basename(f)}", flush=True)
-                    if os.path.getsize(f) < 1e6:
-                        os.remove(f)
-                    else:
-                        failed_dir = self.raw_dir / "failed"
-                        failed_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.move(f, str(failed_dir / os.path.basename(f)))
-                if not part:
-                    continue
-                out = self.out_name(u, next((t for *_, t in s if t.strip()), ""), s[0][0])
-                t0 = time.time()
-                how, err = self.merge_file(part, out)
-                if how:
-                    mins = sum(d for _, d, _, _ in part) / 60
-                    done[u] = done.get(u, 0.0) + mins
-                    print(
-                        f"  ✓ {out.name}  ({len(part)} đoạn, {how}, {mins:.1f} phút, {time.time() - t0:.0f}s)",
-                        flush=True,
-                    )
-                    dest = None if self.delete_raw else (self.raw_dir / "merged")
+    def _merge_one_session(self, u: str, s: list) -> tuple[str, float]:
+        part = []
+        for st, f, title, cached_info in s:
+            q, dur, a = cached_info if cached_info is not None else media_info(f)
+            if q != "?" and dur >= 1:
+                part.append((f, dur, q, a))
+                continue
+            print(f"  bỏ đoạn hỏng/rỗng: {os.path.basename(f)}", flush=True)
+            if os.path.exists(f):
+                if os.path.getsize(f) < 1e6:
+                    os.remove(f)
                 else:
-                    print(f"  ✗ gộp lỗi {u}, giữ .flv gốc trong raw/failed: {err}", flush=True)
-                    dest = self.raw_dir / "failed"
-                for f, *_ in part:
-                    for x in (f, f[:-4] + ".jpg"):
-                        if not os.path.exists(x):
-                            continue
-                        if dest:
-                            dest.mkdir(parents=True, exist_ok=True)
-                            shutil.move(x, str(dest / os.path.basename(x)))
-                        else:
-                            os.remove(x)
+                    failed_dir = self.raw_dir / "failed"
+                    failed_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(f, str(failed_dir / os.path.basename(f)))
+        if not part:
+            return u, 0.0
+
+        title = next((t for _, _, t, _ in s if t.strip()), "")
+        out = self.out_name(u, title, s[0][0])
+        t0 = time.time()
+        how, err = self.merge_file(part, out)
+        mins = 0.0
+        if how:
+            mins = sum(d for _, d, _, _ in part) / 60
+            print(
+                f"  ✓ {out.name} ({len(part)} đoạn, {how}, {mins:.1f} phút, {time.time() - t0:.1f}s)",
+                flush=True,
+            )
+            dest = None if self.delete_raw else (self.raw_dir / "merged")
+        else:
+            if out.exists() and out.stat().st_size == 0:
+                out.unlink(missing_ok=True)
+            print(f"  ✗ gộp lỗi {u}, giữ .flv gốc trong raw/failed: {err}", flush=True)
+            dest = self.raw_dir / "failed"
+
+        for f, *_ in part:
+            for x in (f, f[:-4] + ".jpg"):
+                if not os.path.exists(x):
+                    continue
+                if dest:
+                    dest.mkdir(parents=True, exist_ok=True)
+                    shutil.move(x, str(dest / os.path.basename(x)))
+                else:
+                    os.remove(x)
+        return u, mins
+
+    def merge_ready(self, final: bool = False, quiet_min: int = 5) -> dict[str, float]:
+        now = time.time()
+        tasks = []
+        for u, ss in sorted(self.sessions_by_user(use_duration=final).items()):
+            for s in ss:
+                if not final and now - max(os.path.getmtime(f) for _, f, _, _ in s) < quiet_min * 60:
+                    continue
+                tasks.append((u, s))
+        if not tasks:
+            return {}
+
+        done: dict[str, float] = {}
+        if final and self.workers > 1 and len(tasks) > 1:
+            print(f"Gộp song song {len(tasks)} phiên bằng {min(self.workers, len(tasks))} luồng...", flush=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(self.workers, len(tasks))) as ex:
+                futs = [ex.submit(self._merge_one_session, u, s) for u, s in tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    u, mins = fut.result()
+                    if mins > 0:
+                        done[u] = done.get(u, 0.0) + mins
+        else:
+            for u, s in tasks:
+                u, mins = self._merge_one_session(u, s)
+                if mins > 0:
+                    done[u] = done.get(u, 0.0) + mins
         return done
 
     def make_zips(self, zip_dir: Path, part_gb: float = 1.8, delete_after: bool = True) -> list[Path]:
@@ -325,9 +355,8 @@ def dir_size_gb(path: Path) -> float:
     total = 0
     for root, _, files in os.walk(path):
         for name in files:
-            p = os.path.join(root, name)
             try:
-                total += os.path.getsize(p)
+                total += os.path.getsize(os.path.join(root, name))
             except OSError:
                 pass
     return total / 1e9
@@ -400,49 +429,20 @@ def add_streamer(u: str, port: int, priority: str = "HIGH"):
             api("PUT", f"/streamers/{s['id']}", port, json={"enabled": True, "priority": priority})
         return s
     return api(
-        "POST",
-        "/streamers",
-        port,
-        json={
-            "name": u,
-            "url": f"https://www.bigo.tv/{u}",
-            "enabled": True,
-            "priority": priority,
-        },
+        "POST", "/streamers", port,
+        json={"name": u, "url": f"https://www.bigo.tv/{u}", "enabled": True, "priority": priority},
     )
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Ghi hình danh sách Bigo Live cố định bằng rust-srec")
-    ap.add_argument("--srec", required=True, help="Đường dẫn tới binary rust-srec")
-    ap.add_argument("--usernames-file", default="usernames.txt", help="File danh sách ID")
-    ap.add_argument("--usernames", default="", help="Ghi đè danh sách ID (cách nhau bằng dấu phẩy hoặc khoảng trắng)")
-    ap.add_argument("--save-dir", required=True, help="Thư mục lưu raw/ và MP4")
-    ap.add_argument("--zip-dir", required=True, help="Thư mục xuất file .zip")
-    ap.add_argument("--srec-home", required=True, help="Thư mục DB & log của rust-srec")
-    ap.add_argument("--record-hours", type=float, default=5.0, help="Số giờ ghi trước khi dừng để gộp + nén")
-    ap.add_argument("--max-output-gb", type=float, default=10.0, help="Dừng ghi khi thư mục lưu đạt ngưỡng GB")
-    ap.add_argument("--min-free-gb", type=float, default=2.0, help="Dừng ghi khi ổ đĩa còn dưới ngưỡng GB")
-    ap.add_argument("--zip-part-gb", type=float, default=1.8, help="Kích thước tối đa mỗi file zip (GB)")
-    ap.add_argument("--session-end-min", type=int, default=5, help="Số phút im lặng để coi phiên live đã kết thúc")
-    ap.add_argument("--check-every", type=int, default=180, help="Chu kỳ kiểm tra & gộp (giây)")
-    ap.add_argument("--port", type=int, default=12555)
-    ap.add_argument("--max-concurrent", type=int, default=30)
-    args = ap.parse_args()
-
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
-
+def run_record(args, merge_during: bool = False):
     ids = load_usernames(args.usernames, Path(args.usernames_file))
     save_dir = Path(args.save_dir)
-    zip_dir = Path(args.zip_dir)
     srec_home = Path(args.srec_home)
     raw_dir = save_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    zip_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Bắt đầu phiên ghi {args.record_hours:.2f} giờ cho {len(ids)} streamer: {', '.join(ids)}", flush=True)
-    merger = Merger(save_dir=save_dir)
+    print(f"[RECORD] Bắt đầu ghi {args.record_hours:.2f} giờ cho {len(ids)} streamer...", flush=True)
+    merger = Merger(save_dir=save_dir, workers=args.workers) if merge_during else None
     t0 = time.time()
     deadline = t0 + max(args.record_hours, 0.01) * 3600
     proc = None
@@ -462,30 +462,27 @@ def main():
         ensure_running()
         while not STOP_REQUESTED:
             ensure_running()
-            try:
-                merger.merge_ready(final=False, quiet_min=args.session_end_min)
-            except Exception as e:
-                print(f"[gộp] lỗi: {e!r}", flush=True)
+            if merger:
+                try:
+                    merger.merge_ready(final=False, quiet_min=args.session_end_min)
+                except Exception as e:
+                    print(f"[gộp] lỗi: {e!r}", flush=True)
 
             used = dir_size_gb(save_dir)
             free_gb = shutil.disk_usage(save_dir).free / 1e9
             left = max(int(deadline - time.time()), 0)
-            mp4_cnt = len(glob.glob(str(save_dir / "*.mp4")))
             flv_cnt = len(glob.glob(str(raw_dir / "*.flv")))
-            print(
-                f"[{datetime.datetime.now(VN):%H:%M:%S}] còn {left // 3600}g{left % 3600 // 60:02d}p"
-                f" | dữ liệu {used:.2f}/{args.max_output_gb:.1f} GB"
-                f" | trống {free_gb:.2f} GB | {flv_cnt} .flv | {mp4_cnt} .mp4",
-                flush=True,
-            )
+            live = []
             try:
-                active = [s for s in streamers(args.port) if s.get("state") not in ("NOT_LIVE", "OUT_OF_SCHEDULE", None)]
-                if active:
-                    summary = ", ".join(f"{s['name']}({s['state']})" for s in active)
-                    print(f"  đang hoạt động: {summary}", flush=True)
+                live = [s["name"] for s in streamers(args.port) if s.get("state") == "LIVE"]
             except Exception as e:
                 print(f"[trạng thái] lỗi: {e!r}", flush=True)
-
+            print(
+                f"[{datetime.datetime.now(VN):%H:%M:%S}] còn {left // 3600}g{left % 3600 // 60:02d}p"
+                f" | dữ liệu {used:.2f}/{args.max_output_gb:.1f} GB | trống {free_gb:.1f} GB"
+                f" | {flv_cnt} .flv | LIVE ({len(live)}): {', '.join(live) or '-'}",
+                flush=True,
+            )
             if time.time() >= deadline:
                 print("Hết thời gian ghi (record_hours).", flush=True)
                 break
@@ -502,22 +499,79 @@ def main():
                     break
                 time.sleep(1)
     finally:
-        print("\nDừng rust-srec để gộp các đoạn .flv còn lại...", flush=True)
+        print("\n[RECORD] Dừng rust-srec...", flush=True)
         stop_srec(proc)
         time.sleep(3)
-        print(f"Còn {len(glob.glob(str(raw_dir / '*.flv')))} đoạn .flv chưa gộp.", flush=True)
-        try:
-            merger.merge_ready(final=True)
-            zips = merger.make_zips(zip_dir, part_gb=args.zip_part_gb, delete_after=True)
-        finally:
+        # Xóa file .flv rỗng < 10 KB trước khi đóng gói chuyển sang job merge
+        kept = 0
+        for f in glob.glob(str(raw_dir / "*.flv")):
+            if os.path.getsize(f) < 10_000:
+                os.remove(f)
+            else:
+                kept += 1
+        print(f"[RECORD] Hoàn tất: còn {kept} file .flv hợp lệ ({dir_size_gb(raw_dir):.2f} GB).", flush=True)
+        if merger:
             merger.cleanup()
 
-        if zips:
-            print(f"\nĐã tạo {len(zips)} file zip:", flush=True)
+
+def run_merge(args):
+    save_dir = Path(args.save_dir)
+    raw_dir = save_dir / "raw"
+    flvs = sorted(glob.glob(str(raw_dir / "*.flv")))
+    print(f"[MERGE] Tìm thấy {len(flvs)} đoạn .flv cần gộp (workers={args.workers})...", flush=True)
+    merger = Merger(save_dir=save_dir, workers=args.workers)
+    try:
+        t0 = time.time()
+        merger.merge_ready(final=True)
+        mp4s = sorted(glob.glob(str(save_dir / "*.mp4")))
+        print(f"[MERGE] Hoàn tất sau {time.time() - t0:.1f}s -> tạo được {len(mp4s)} file MP4:", flush=True)
+        for m in mp4s:
+            print(f"  {os.path.basename(m)}  ({os.path.getsize(m) / 1e6:.1f} MB)", flush=True)
+        if args.make_zips and args.zip_dir:
+            zips = merger.make_zips(Path(args.zip_dir), part_gb=args.zip_part_gb, delete_after=True)
+            print(f"[MERGE] Đã nén {len(zips)} file zip.", flush=True)
             for z in zips:
-                print(f"  {z.name}  {z.stat().st_size / 1e9:.2f} GB", flush=True)
-        else:
-            print("\nKhông có video nào được ghi trong phiên này.", flush=True)
+                print(f"  {z.name}  ({z.stat().st_size / 1e9:.2f} GB)", flush=True)
+    finally:
+        merger.cleanup()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Ghi hình & gộp video Bigo Live trên GitHub Actions")
+    ap.add_argument("--mode", choices=("record", "merge", "all"), default="all")
+    ap.add_argument("--srec", default="", help="Đường dẫn tới binary rust-srec (bắt buộc khi mode=record/all)")
+    ap.add_argument("--usernames-file", default="usernames.txt")
+    ap.add_argument("--usernames", default="")
+    ap.add_argument("--save-dir", required=True)
+    ap.add_argument("--zip-dir", default="")
+    ap.add_argument("--make-zips", action="store_true", help="Nén các MP4 thành zip (khi upload Release)")
+    ap.add_argument("--srec-home", default="/tmp/bigo_srec_home")
+    ap.add_argument("--record-hours", type=float, default=5.0)
+    ap.add_argument("--max-output-gb", type=float, default=10.0)
+    ap.add_argument("--min-free-gb", type=float, default=2.0)
+    ap.add_argument("--zip-part-gb", type=float, default=1.8)
+    ap.add_argument("--session-end-min", type=int, default=5)
+    ap.add_argument("--check-every", type=int, default=180)
+    ap.add_argument("--port", type=int, default=12555)
+    ap.add_argument("--max-concurrent", type=int, default=30)
+    ap.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 2))
+    args = ap.parse_args()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    if args.mode == "record":
+        if not args.srec:
+            raise SystemExit("Thiếu --srec cho --mode record")
+        run_record(args, merge_during=False)
+    elif args.mode == "merge":
+        run_merge(args)
+    else:
+        if not args.srec:
+            raise SystemExit("Thiếu --srec cho --mode all")
+        run_record(args, merge_during=True)
+        args.make_zips = bool(args.zip_dir)
+        run_merge(args)
 
 
 if __name__ == "__main__":

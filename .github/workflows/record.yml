@@ -4,30 +4,26 @@ on:
   workflow_dispatch:
     inputs:
       record_hours:
-        description: "Số giờ ghi (tối đa ~5.3 giờ do giới hạn 6 giờ của GitHub Actions)"
+        description: "Số giờ ghi (ví dụ 0.05 = 3 phút để test nhanh; tối đa 5.5 giờ)"
         required: false
         default: "5.0"
       max_output_gb:
-        description: "Dừng ghi khi thư mục video đạt ngưỡng GB"
+        description: "Dừng ghi khi thư mục video thô đạt ngưỡng GB"
         required: false
         default: "10.0"
-      zip_part_gb:
-        description: "Dung lượng tối đa mỗi file zip (GB)"
-        required: false
-        default: "1.8"
       usernames:
-        description: "Ghi đè danh sách ID (để trống = dùng toàn bộ usernames.txt)"
+        description: "Ghi đè danh sách ID (ví dụ: 1110178289; để trống = dùng toàn bộ usernames.txt)"
         required: false
         default: ""
       upload_target:
-        description: "Nơi lưu file zip sau khi ghi"
+        description: "Nơi lưu MP4 sau khi job gộp hoàn tất"
         type: choice
         options:
           - artifact
           - release
         default: artifact
       retention_days:
-        description: "Số ngày giữ Artifact (khi chọn artifact)"
+        description: "Số ngày giữ Artifact MP4"
         required: false
         default: "7"
 
@@ -35,9 +31,13 @@ permissions:
   contents: write
 
 jobs:
+  # ===== JOB 1: CHỈ GHI HÌNH & LƯU FILE THÔ (.flv) =====
   record:
+    name: "1. Record (.flv)"
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    outputs:
+      has_raw: ${{ steps.check_raw.outputs.has_raw }}
     env:
       SREC_RELEASE: rust-srec-v0.9.0
       WORK_DIR: /tmp/bigo_gha
@@ -48,58 +48,125 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cài ffmpeg, requests và tải rust-srec
+      - name: Cài requests và tải rust-srec
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
           pip install -q requests
-          mkdir -p "$WORK_DIR/bin" "$WORK_DIR/records" "$WORK_DIR/zips" "$WORK_DIR/srec_home"
+          mkdir -p "$WORK_DIR/bin" "$WORK_DIR/records/raw" "$WORK_DIR/srec_home"
           curl -sSL -o "$WORK_DIR/bin/rust-srec" \
             "https://github.com/hua0512/rust-srec/releases/download/${SREC_RELEASE}/rust-srec-x86_64-unknown-linux-gnu"
           chmod +x "$WORK_DIR/bin/rust-srec"
 
-      - name: Ghi hình và gộp video
+      - name: Ghi hình livestream (.flv)
         run: |
           python -u tools/record_gha.py \
+            --mode record \
             --srec "$WORK_DIR/bin/rust-srec" \
             --usernames-file usernames.txt \
             --usernames "${{ inputs.usernames }}" \
             --save-dir "$WORK_DIR/records" \
-            --zip-dir "$WORK_DIR/zips" \
             --srec-home "$WORK_DIR/srec_home" \
             --record-hours "${{ inputs.record_hours }}" \
-            --max-output-gb "${{ inputs.max_output_gb }}" \
-            --zip-part-gb "${{ inputs.zip_part_gb }}"
+            --max-output-gb "${{ inputs.max_output_gb }}"
 
-      - name: Kiểm tra file zip đầu ra
-        id: check_zips
+      - name: Kiểm tra các đoạn .flv đã ghi
+        id: check_raw
         if: always()
         run: |
           shopt -s nullglob
-          files=("$WORK_DIR/zips"/*.zip)
+          files=("$WORK_DIR/records/raw"/*.flv)
           if [ ${#files[@]} -gt 0 ]; then
-            echo "has_zips=true" >> "$GITHUB_OUTPUT"
+            echo "has_raw=true" >> "$GITHUB_OUTPUT"
             ls -lh "${files[@]}"
           else
-            echo "has_zips=false" >> "$GITHUB_OUTPUT"
-            echo "Không có file zip nào được tạo."
+            echo "has_raw=false" >> "$GITHUB_OUTPUT"
+            echo "Không có đoạn .flv nào được ghi trong phiên này."
           fi
 
-      - name: Tải lên GitHub Actions Artifact
-        if: always() && steps.check_zips.outputs.has_zips == 'true' && inputs.upload_target == 'artifact'
+      - name: Đẩy .flv tạm sang Job 2 (Artifact trung gian)
+        if: always() && steps.check_raw.outputs.has_raw == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: bigo-videos-${{ github.run_id }}
-          path: /tmp/bigo_gha/zips/*.zip
+          name: bigo-raw-${{ github.run_id }}
+          path: /tmp/bigo_gha/records/raw/*.flv
+          retention-days: 1
+          compression-level: 0
+
+  # ===== JOB 2: ĐỢI JOB 1 XONG -> GỘP SONG SONG THÀNH MP4 =====
+  merge:
+    name: "2. Fast Merge -> MP4"
+    needs: record
+    if: always() && needs.record.outputs.has_raw == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      WORK_DIR: /tmp/bigo_merge
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài ffmpeg và requests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q requests
+          mkdir -p "$WORK_DIR/records/raw" "$WORK_DIR/zips"
+
+      - name: Tải .flv thô từ Job 1
+        uses: actions/download-artifact@v4
+        with:
+          name: bigo-raw-${{ github.run_id }}
+          path: /tmp/bigo_merge/records/raw
+
+      - name: Gộp song song thành MP4 (copy nhanh / ultrafast)
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.upload_target }}" = "release" ]; then
+            EXTRA_ARGS="--make-zips --zip-dir $WORK_DIR/zips --zip-part-gb 1.8"
+          fi
+          python -u tools/record_gha.py \
+            --mode merge \
+            --save-dir "$WORK_DIR/records" \
+            --workers 4 \
+            $EXTRA_ARGS
+
+      - name: Kiểm tra file đầu ra
+        id: check_out
+        if: always()
+        run: |
+          shopt -s nullglob
+          if [ "${{ inputs.upload_target }}" = "release" ]; then
+            files=("$WORK_DIR/zips"/*.zip)
+          else
+            files=("$WORK_DIR/records"/*.mp4)
+          fi
+          if [ ${#files[@]} -gt 0 ]; then
+            echo "has_out=true" >> "$GITHUB_OUTPUT"
+            ls -lh "${files[@]}"
+          else
+            echo "has_out=false" >> "$GITHUB_OUTPUT"
+            echo "Không có file MP4/ZIP nào sau khi gộp."
+          fi
+
+      - name: Lưu MP4 vào GitHub Actions Artifact
+        if: always() && steps.check_out.outputs.has_out == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bigo-mp4-${{ github.run_id }}
+          path: |
+            /tmp/bigo_merge/records/*.mp4
+            /tmp/bigo_merge/records/raw/failed/*.flv
           retention-days: ${{ inputs.retention_days }}
           compression-level: 0
 
-      - name: Tạo GitHub Release đính kèm file zip
-        if: always() && steps.check_zips.outputs.has_zips == 'true' && inputs.upload_target == 'release'
+      - name: Tạo GitHub Release đính kèm file ZIP
+        if: always() && steps.check_out.outputs.has_out == 'true' && inputs.upload_target == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="rec-$(TZ=Asia/Ho_Chi_Minh date +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
           gh release create "$TAG" "$WORK_DIR"/zips/*.zip \
             --title "Bigo Live ${TAG}" \
-            --notes "Ghi tự động qua GitHub Actions (run #${GITHUB_RUN_NUMBER})."
+            --notes "Ghi và gộp tự động qua GitHub Actions 2-job (run #${GITHUB_RUN_NUMBER})."
