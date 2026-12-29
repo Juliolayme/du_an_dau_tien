@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -29,13 +30,15 @@ def _make_flv(path: Path, size: str, secs: int = 2):
 
 
 def test_parallel_merge_ignores_reset_mtime(tmp_path, monkeypatch):
-    sys.path.insert(0, str(ROOT / "tools"))
-    import record_gha
-
-    # Không gọi mạng khi lấy nickname
+    fake = types.ModuleType("requests")
     def offline(*a, **k):
         raise OSError("offline")
-    monkeypatch.setattr(record_gha.requests, "get", offline)
+    fake.get = offline
+    fake.RequestException = Exception
+    monkeypatch.setitem(sys.modules, "requests", fake)
+    sys.modules.pop("record_gha", None)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import record_gha
 
     save = tmp_path / "records"
     raw = save / "raw"
