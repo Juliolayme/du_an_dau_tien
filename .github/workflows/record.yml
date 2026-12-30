@@ -10,7 +10,7 @@ on:
       max_output_gb:
         description: "Dừng ghi khi thư mục video thô đạt ngưỡng GB"
         required: false
-        default: "10.0"
+        default: "70.0"
       usernames:
         description: "Ghi đè danh sách ID (ví dụ: 1110178289; để trống = dùng toàn bộ usernames.txt)"
         required: false
@@ -23,7 +23,7 @@ on:
       target_live:
         description: "Số luồng LIVE tối thiểu (khi auto_pick=true)"
         required: false
-        default: "10"
+        default: "20"
       upload_target:
         description: "Nơi lưu MP4 sau khi job gộp hoàn tất"
         type: choice
