@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   # ===== JOB 1: CHỈ GHI HÌNH & LƯU FILE THÔ (.flv) =====
@@ -119,6 +120,18 @@ jobs:
         with:
           name: bigo-raw-${{ github.run_id }}
           path: /tmp/bigo_merge/records/raw
+
+      - name: Xóa Artifact .flv thô ngay sau khi tải (chỉ giữ lại MP4 cho nhẹ)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ART_ID=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq ".artifacts[] | select(.name == \"bigo-raw-${GITHUB_RUN_ID}\") | .id" | head -n 1)
+          if [ -n "$ART_ID" ]; then
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ART_ID}"
+            echo "Đã xóa Artifact trung gian bigo-raw-${GITHUB_RUN_ID} (id=${ART_ID})."
+          fi
 
       - name: Gộp song song thành MP4 (copy nhanh / ultrafast)
         run: |
