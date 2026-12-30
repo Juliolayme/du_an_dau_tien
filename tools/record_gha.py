@@ -563,19 +563,23 @@ def run_record(args, merge_during: bool = False):
             )
             if img.exists():
                 r["frame"] = str(img)
+        if not any(r.get("frame") for r in rooms) and (home / "server.out").exists():
+            tail = (home / "server.out").read_text(errors="replace")[-800:]
+            print(f"[quét bù] ⚠ Không cắt được khung hình nào từ rust-srec probe. Log cuối:\n{tail}", flush=True)
         shutil.rmtree(home, ignore_errors=True)
 
     def classify_and_filter(rooms: list[dict]):
         import torch
         from PIL import Image
         from transformers import AutoModel, AutoProcessor, pipeline
-        if siglip["model"] is None:
+        if siglip["model"] is None or siglip["proc"] is None:
             siglip["model"] = AutoModel.from_pretrained("google/siglip-base-patch16-224").eval()
             siglip["proc"] = AutoProcessor.from_pretrained("google/siglip-base-patch16-224")
         if nsfw_pipe["pipe"] is None:
             nsfw_pipe["pipe"] = pipeline("image-classification", model="Falconsai/nsfw_image_detection", device=-1)
         keys = list(activity_prompts)
         todo = [r for r in rooms if r.get("frame")]
+        print(f"[quét bù] Cắt được khung hình live: {len(todo)}/{len(rooms)} phòng.", flush=True)
         with torch.no_grad():
             for i in range(0, len(todo), 16):
                 b = todo[i:i + 16]
@@ -685,15 +689,18 @@ def run_record(args, merge_during: bool = False):
             free_gb = shutil.disk_usage(save_dir).free / 1e9
             left = max(int(deadline - time.time()), 0)
             flv_cnt = len(glob.glob(str(raw_dir / "*.flv")))
-            live = []
+            live, errs = [], set()
             try:
-                live = [s["name"] for s in streamers(args.port) if s.get("state") == "LIVE"]
+                all_s = streamers(args.port)
+                live = [s["name"] for s in all_s if s.get("state") == "LIVE"]
+                errs = {s.get("last_error") for s in all_s if s.get("last_error")}
             except Exception as e:
                 print(f"[trạng thái] lỗi: {e!r}", flush=True)
+            err_txt = f" | lỗi: {next(iter(errs))[:120]}" if errs else ""
             print(
                 f"[{datetime.datetime.now(VN):%H:%M:%S}] còn {left // 3600}g{left % 3600 // 60:02d}p"
                 f" | dữ liệu {used:.2f}/{args.max_output_gb:.1f} GB | trống {free_gb:.1f} GB"
-                f" | {flv_cnt} .flv | LIVE ({len(live)}): {', '.join(live) or '-'}",
+                f" | {flv_cnt} .flv | LIVE ({len(live)}): {', '.join(live) or '-'}{err_txt}",
                 flush=True,
             )
             if time.time() >= deadline:
