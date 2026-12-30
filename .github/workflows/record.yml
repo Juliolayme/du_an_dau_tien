@@ -16,10 +16,10 @@ on:
         required: false
         default: ""
       auto_pick:
-        description: "Tự quét chọn thêm acc nữ bù theo điểm khán giả khi thiếu luồng LIVE"
+        description: "Tự quét chọn thêm acc nữ bù theo điểm khán giả (nên để false trên GHA để tránh rate-limit IP)"
         type: boolean
         required: false
-        default: true
+        default: false
       target_live:
         description: "Số luồng LIVE tối thiểu (khi auto_pick=true)"
         required: false
