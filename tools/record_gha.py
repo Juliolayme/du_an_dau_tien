@@ -767,7 +767,7 @@ def main():
     ap.add_argument("--make-zips", action="store_true", help="Nén các MP4 thành zip (khi upload Release)")
     ap.add_argument("--srec-home", default="/tmp/bigo_srec_home")
     ap.add_argument("--record-hours", type=float, default=5.0)
-    ap.add_argument("--max-output-gb", type=float, default=70.0)
+    ap.add_argument("--max-output-gb", type=float, default=14.0)
     ap.add_argument("--min-free-gb", type=float, default=2.0)
     ap.add_argument("--zip-part-gb", type=float, default=1.8)
     ap.add_argument("--session-end-min", type=int, default=5)
