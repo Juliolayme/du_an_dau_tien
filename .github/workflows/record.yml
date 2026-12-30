@@ -15,6 +15,15 @@ on:
         description: "Ghi đè danh sách ID (ví dụ: 1110178289; để trống = dùng toàn bộ usernames.txt)"
         required: false
         default: ""
+      auto_pick:
+        description: "Tự quét chọn thêm acc nữ bù theo điểm khán giả khi thiếu luồng LIVE"
+        type: boolean
+        required: false
+        default: true
+      target_live:
+        description: "Số luồng LIVE tối thiểu (khi auto_pick=true)"
+        required: false
+        default: "10"
       upload_target:
         description: "Nơi lưu MP4 sau khi job gộp hoàn tất"
         type: choice
@@ -52,6 +61,12 @@ jobs:
       - name: Cài requests và tải rust-srec
         run: |
           pip install -q requests
+          if [ "${{ inputs.auto_pick }}" = "true" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+            pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch playwright "transformers>=4.45" sentencepiece pillow
+            python -m playwright install --with-deps chromium
+          fi
           mkdir -p "$WORK_DIR/bin" "$WORK_DIR/records/raw" "$WORK_DIR/srec_home"
           curl -sSL -o "$WORK_DIR/bin/rust-srec" \
             "https://github.com/hua0512/rust-srec/releases/download/${SREC_RELEASE}/rust-srec-x86_64-unknown-linux-gnu"
@@ -59,6 +74,10 @@ jobs:
 
       - name: Ghi hình livestream (.flv)
         run: |
+          AUTO_ARGS=""
+          if [ "${{ inputs.auto_pick }}" = "true" ]; then
+            AUTO_ARGS="--auto-pick --target-live ${{ inputs.target_live }}"
+          fi
           python -u tools/record_gha.py \
             --mode record \
             --srec "$WORK_DIR/bin/rust-srec" \
@@ -67,7 +86,8 @@ jobs:
             --save-dir "$WORK_DIR/records" \
             --srec-home "$WORK_DIR/srec_home" \
             --record-hours "${{ inputs.record_hours }}" \
-            --max-output-gb "${{ inputs.max_output_gb }}"
+            --max-output-gb "${{ inputs.max_output_gb }}" \
+            $AUTO_ARGS
 
       - name: Kiểm tra các đoạn .flv đã ghi
         id: check_raw

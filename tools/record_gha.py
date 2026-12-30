@@ -440,12 +440,209 @@ def run_record(args, merge_during: bool = False):
     srec_home = Path(args.srec_home)
     raw_dir = save_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    manual_ids = {u.lower() for u in ids}
 
-    print(f"[RECORD] Bắt đầu ghi {args.record_hours:.2f} giờ cho {len(ids)} streamer...", flush=True)
+    print(
+        f"[RECORD] Bắt đầu ghi {args.record_hours:.2f} giờ cho {len(ids)} streamer cố định"
+        + (f" + tự quét bù theo điểm khán giả (TARGET_LIVE={args.target_live})" if args.auto_pick else "")
+        + "...",
+        flush=True,
+    )
     merger = Merger(save_dir=save_dir, workers=args.workers) if merge_during else None
     t0 = time.time()
     deadline = t0 + max(args.record_hours, 0.01) * 3600
     proc = None
+
+    # --- Theo dõi khán giả & tự tìm acc bù (khi --auto-pick) ---
+    view_history: dict[str, list[tuple[float, int]]] = {}
+    view_window = 60 * 60
+    min_view_span = 8 * 60
+    scan_state: dict = {"checked": {}, "auto": []}
+    siglip = {"model": None, "proc": None}
+    nsfw_pipe = {"pipe": None}
+    probe_port = args.port + 2
+    pick_activities = {"trò chuyện", "nhảy", "hát"}
+    activity_prompts = {
+        "trò chuyện":       "a photo of a woman sitting and talking to the camera",
+        "hát":              "a photo of a woman singing into a microphone",
+        "nhảy":             "a photo of a woman dancing",
+        "ngoài trời":       "a photo of a woman outdoors on the street",
+        "ăn uống":          "a photo of a woman eating food",
+        "chơi nhạc cụ":     "a photo of a woman playing a musical instrument",
+        "game":             "a screenshot of a video game",
+        "PK/nhiều người":   "a split screen video call with several people",
+        "vắng/không người": "an empty room with nobody in it",
+    }
+
+    def list_vn_rooms() -> list[dict]:
+        from playwright.sync_api import sync_playwright
+        tab = '.first-few-list button.country-item[title="Việt Nam"]'
+        items = {}
+        with sync_playwright() as p:
+            b = p.chromium.launch()
+            page = b.new_page(viewport={"width": 1366, "height": 900}, locale="vi-VN")
+
+            def on_resp(r):
+                if "vedioList" in r.url and "tabType=VN" in r.url:
+                    try:
+                        for it in r.json()["data"]["data"]:
+                            items[str(it["bigo_id"])] = it
+                    except Exception:
+                        pass
+
+            page.on("response", on_resp)
+            page.goto("https://www.bigo.tv/vi/show/", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_selector(tab, timeout=30000)
+            page.wait_for_timeout(2000)
+            page.locator(tab).click()
+            page.wait_for_timeout(4000)
+            for _ in range(8):
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                page.wait_for_timeout(2500)
+            b.close()
+        return [{
+            "bigo_id": str(it["bigo_id"]),
+            "nickname": (it.get("nick_name") or "").strip(),
+            "title": (it.get("room_topic") or "").strip(),
+            "viewers": int(it.get("user_count") or 0),
+            "gender": str((it.get("data2") or {}).get("gender")),
+        } for it in items.values()]
+
+    def track_viewers(rooms: list[dict], now: float):
+        max_gap = max(25, args.track_every_min * 2.5) * 60
+        for r in rooms:
+            h = view_history.get(r["bigo_id"], [])
+            if h and now - h[-1][0] > max_gap:
+                h = []
+            view_history[r["bigo_id"]] = [x for x in h if now - x[0] <= view_window] + [(now, int(r["viewers"]))]
+        for k in [k for k, h in view_history.items() if now - h[-1][0] > view_window]:
+            del view_history[k]
+
+    def audience_score(history: list[tuple[float, int]]):
+        if len(history) < 2 or history[-1][0] - history[0][0] < min_view_span:
+            return None
+        (t_a, first), (t_b, last) = history[0], history[-1]
+        growth = (last - first) / max(first, args.min_viewers, 1) * 1800 / (t_b - t_a)
+        keep = last / max(max(v for _, v in history), 1)
+        size = min(1.0, last / 500)
+        wg, wk, ws = 0.50, 0.35, 0.15
+        score = 100 * (wg * min(1.0, max(0.0, growth / 0.5)) + wk * keep + ws * size) / (wg + wk + ws)
+        return round(score, 1), round(growth * 100), round(keep * 100)
+
+    def grab_probe_frames(rooms: list[dict], seconds: int = 25, batch: int = 8):
+        home = srec_home.parent / "probe"
+        shutil.rmtree(home, ignore_errors=True)
+        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch)
+        try:
+            for i in range(0, len(rooms), batch):
+                sids = []
+                for r in rooms[i:i + batch]:
+                    res = api("POST", "/streamers", probe_port, json={
+                        "name": r["bigo_id"], "url": f"https://www.bigo.tv/{r['bigo_id']}", "enabled": True
+                    })
+                    sids.append(res["id"])
+                time.sleep(seconds)
+                for sid in sids:
+                    api("PUT", f"/streamers/{sid}", probe_port, json={"enabled": False})
+                time.sleep(4)
+        finally:
+            stop_srec(p_probe)
+        frame_dir = srec_home.parent / "scan_frames"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        for r in rooms:
+            r["frame"] = None
+            fl = sorted(glob.glob(str(home / "out" / f"{r['bigo_id']}-*.flv")), key=os.path.getsize)
+            if not fl:
+                continue
+            dur = media_info(fl[-1])[1]
+            img = frame_dir / f"{r['bigo_id']}.jpg"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-ss", f"{dur / 2:.1f}", "-i", fl[-1],
+                 "-frames:v", "1", "-vf", "scale=360:-2", str(img)],
+                capture_output=True,
+            )
+            if img.exists():
+                r["frame"] = str(img)
+        shutil.rmtree(home, ignore_errors=True)
+
+    def classify_and_filter(rooms: list[dict]):
+        import torch
+        from PIL import Image
+        from transformers import AutoModel, AutoProcessor, pipeline
+        if siglip["model"] is None:
+            siglip["model"] = AutoModel.from_pretrained("google/siglip-base-patch16-224").eval()
+            siglip["proc"] = AutoProcessor.from_pretrained("google/siglip-base-patch16-224")
+        if nsfw_pipe["pipe"] is None:
+            nsfw_pipe["pipe"] = pipeline("image-classification", model="Falconsai/nsfw_image_detection", device=-1)
+        keys = list(activity_prompts)
+        todo = [r for r in rooms if r.get("frame")]
+        with torch.no_grad():
+            for i in range(0, len(todo), 16):
+                b = todo[i:i + 16]
+                imgs = [Image.open(r["frame"]).convert("RGB") for r in b]
+                inp = siglip["proc"](text=list(activity_prompts.values()), images=imgs, return_tensors="pt", padding="max_length")
+                for r, img, pr in zip(b, imgs, siglip["model"](**inp).logits_per_image.softmax(-1)):
+                    k = int(pr.argmax())
+                    r["ai"], r["conf"] = keys[k], round(float(pr[k]), 2)
+                    preds = nsfw_pipe["pipe"](img)
+                    r["nsfw"] = round(next((float(x["score"]) for x in preds if x["label"].lower() == "nsfw"), 0.0), 2)
+
+    def scan_and_topup(rooms: list[dict]) -> bool:
+        live_now = sum(1 for s in streamers(args.port) if s["enabled"] and s.get("state") == "LIVE")
+        need = args.target_live - live_now
+        slots = args.max_auto - len(scan_state["auto"])
+        if need <= 0:
+            print(f"[quét bù] Đang ghi {live_now}/{args.target_live} luồng -> đã đủ.", flush=True)
+            return True
+        if slots <= 0:
+            print(f"[quét bù] Đã đạt giới hạn MAX_AUTO ({args.max_auto}).", flush=True)
+            return True
+        take = min(need, slots)
+        now = time.time()
+        have_ids = {s["name"].lower() for s in streamers(args.port)}
+        fem = [r for r in rooms if r["gender"] == "1"]
+        scored, cand = 0, []
+        for r in fem:
+            res = audience_score(view_history.get(r["bigo_id"], []))
+            if res is None:
+                continue
+            scored += 1
+            r["score"], r["growth"], r["keep"] = res
+            if (r["viewers"] >= args.min_viewers and r["score"] >= args.min_audience
+                    and r["bigo_id"].lower() not in have_ids
+                    and r["bigo_id"].lower() not in manual_ids
+                    and now - scan_state["checked"].get(r["bigo_id"], 0) > args.recheck_hours * 3600):
+                cand.append(r)
+        if fem and not scored:
+            print(f"[quét bù] Đang ghi {live_now}/{args.target_live} | chưa đủ số liệu 8 phút, sẽ chọn ở lần kế tiếp.", flush=True)
+            return False
+        cand = sorted(cand, key=lambda r: -r["score"])[:args.top_check]
+        print(f"[quét bù] Đang ghi {live_now}/{args.target_live} (thiếu {need}) | xét {len(cand)} phòng điểm khán giả cao nhất...", flush=True)
+        if not cand:
+            return True
+        grab_probe_frames(cand)
+        classify_and_filter(cand)
+        added = 0
+        for r in sorted(cand, key=lambda x: -x["score"]):
+            if added >= take:
+                break
+            scan_state["checked"][r["bigo_id"]] = now
+            if not r.get("frame"):
+                continue
+            if r.get("ai") not in pick_activities or r.get("conf", 0) < args.min_conf:
+                continue
+            if r.get("nsfw", 0) >= 0.50:
+                print(f"   🛡 bỏ qua {r['bigo_id']}: nguy cơ vi phạm chính sách ({r['nsfw']:.2f})", flush=True)
+                continue
+            add_streamer(r["bigo_id"], args.port, priority="NORMAL")
+            scan_state["auto"].append(r["bigo_id"])
+            added += 1
+            print(
+                f"   + DUYỆT {r['bigo_id']:<12} điểm {r['score']:>5} | {r['viewers']:>4} xem, "
+                f"tăng {r['growth']:+d}%/30p, giữ {r['keep']}% | {r['ai']} ({r['conf']:.2f}) | {r['nickname'][:24]}",
+                flush=True,
+            )
+        return True
 
     def ensure_running():
         nonlocal proc
@@ -457,11 +654,27 @@ def run_record(args, merge_during: bool = False):
         proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent)
         for u in ids:
             add_streamer(u, args.port, priority="HIGH")
+        for u in scan_state["auto"]:
+            add_streamer(u, args.port, priority="NORMAL")
 
+    next_track = 0.0
+    next_scan = 0.0
     try:
         ensure_running()
         while not STOP_REQUESTED:
             ensure_running()
+            if args.auto_pick and time.time() >= next_track:
+                try:
+                    rooms = list_vn_rooms()
+                    track_viewers(rooms, time.time())
+                    print(f"[khán giả] Đã ghi nhận {len(rooms)} phòng tab VN (lịch sử {len(view_history)} phòng).", flush=True)
+                    next_track = time.time() + args.track_every_min * 60
+                    if time.time() >= next_scan and scan_and_topup(rooms):
+                        next_scan = time.time() + args.scan_every_min * 60
+                except Exception as e:
+                    print(f"[quét bù] lỗi: {e!r}", flush=True)
+                    next_track = time.time() + args.track_every_min * 60
+
             if merger:
                 try:
                     merger.merge_ready(final=False, quiet_min=args.session_end_min)
@@ -555,6 +768,16 @@ def main():
     ap.add_argument("--port", type=int, default=12555)
     ap.add_argument("--max-concurrent", type=int, default=30)
     ap.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 2))
+    ap.add_argument("--auto-pick", action="store_true", help="Tự quét tab VN chọn acc bù theo điểm khán giả khi thiếu luồng")
+    ap.add_argument("--target-live", type=int, default=10)
+    ap.add_argument("--scan-every-min", type=int, default=30)
+    ap.add_argument("--track-every-min", type=int, default=10)
+    ap.add_argument("--top-check", type=int, default=25)
+    ap.add_argument("--max-auto", type=int, default=40)
+    ap.add_argument("--min-viewers", type=int, default=30)
+    ap.add_argument("--min-audience", type=float, default=40.0)
+    ap.add_argument("--min-conf", type=float, default=0.45)
+    ap.add_argument("--recheck-hours", type=float, default=3.0)
     args = ap.parse_args()
 
     signal.signal(signal.SIGTERM, _on_signal)
