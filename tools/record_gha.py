@@ -650,7 +650,11 @@ def run_record(args, merge_during: bool = False):
         frame_dir.mkdir(parents=True, exist_ok=True)
         for r in rooms:
             r["frame"] = None
-            fl = sorted(glob.glob(str(home / "out" / f"{r['bigo_id']}-*.flv")), key=os.path.getsize)
+            pat = f"{r['bigo_id']}-*"
+            fl = sorted(
+                [f for f in find_raw_segments(home / "out") if os.path.basename(f).lower().startswith(f"{r['bigo_id'].lower()}-")],
+                key=os.path.getsize,
+            )
             if not fl:
                 continue
             dur = media_info(fl[-1])[1]
