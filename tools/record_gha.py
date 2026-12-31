@@ -447,9 +447,8 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
         tail = (home / "server.out").read_text(errors="replace")[-2000:]
         raise SystemExit(f"rust-srec không khởi động được:\n{tail}")
     patch_cfg: dict = {"max_concurrent_downloads": max_concurrent}
-    pcfg = _parse_proxy_config(proxy_url)
-    if pcfg:
-        patch_cfg["proxy_config"] = pcfg
+    if proxy_url and proxy_url.strip():
+        patch_cfg["proxy_route"] = {"kind": "system"}
     api("PATCH", "/config/global", port, json=patch_cfg)
     return proc
 
