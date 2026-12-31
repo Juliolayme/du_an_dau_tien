@@ -81,6 +81,7 @@ jobs:
         env:
           CF_PROXY_HOST: ${{ secrets.CF_PROXY_HOST }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
+          BIGO_COOKIE: ${{ secrets.BIGO_COOKIE }}
         run: |
           AUTO_ARGS=""
           if [ "${{ inputs.auto_pick }}" = "true" ]; then

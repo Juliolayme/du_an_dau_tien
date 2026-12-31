@@ -420,7 +420,7 @@ def start_cf_proxy_tunnel(cf_host: str, local_port: int = 8888) -> subprocess.Po
     raise SystemExit(f"Không mở được Cloudflare TCP tunnel tới {cf_host} trên cổng {local_port}")
 
 
-def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: int, proxy_url: str = "") -> subprocess.Popen:
+def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: int, proxy_url: str = "", bigo_cookie: str = "") -> subprocess.Popen:
     home.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(
@@ -464,6 +464,9 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
         except Exception as e:
             print(f"[PROXY TEST] lỗi: {e!r}", flush=True)
     api("PATCH", "/config/global", port, json=patch_cfg)
+    if bigo_cookie and bigo_cookie.strip():
+        api("PATCH", "/config/platforms/platform-bigo", port, json={"cookies": bigo_cookie.strip()})
+        print("[AUTH] Đã nạp BIGO_COOKIE cho platform-bigo.", flush=True)
     return proc
 
 
@@ -521,6 +524,7 @@ def run_record(args, merge_during: bool = False):
     proc = None
     cf_host = (args.cf_proxy_host or os.environ.get("CF_PROXY_HOST") or "").strip()
     proxy_url = (args.proxy_url or os.environ.get("PROXY_URL") or "").strip()
+    bigo_cookie = (args.bigo_cookie or os.environ.get("BIGO_COOKIE") or "").strip()
     if cf_host and not proxy_url:
         proxy_url = f"http://127.0.0.1:{args.cf_proxy_port}"
     cf_proc = start_cf_proxy_tunnel(cf_host, args.cf_proxy_port) if cf_host else None
@@ -607,7 +611,7 @@ def run_record(args, merge_during: bool = False):
     def grab_probe_frames(rooms: list[dict], seconds: int = 25, batch: int = 8):
         home = srec_home.parent / "probe"
         shutil.rmtree(home, ignore_errors=True)
-        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch, proxy_url=proxy_url)
+        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch, proxy_url=proxy_url, bigo_cookie=bigo_cookie)
         try:
             for i in range(0, len(rooms), batch):
                 sids = []
@@ -730,7 +734,7 @@ def run_record(args, merge_during: bool = False):
         if proc is not None and (srec_home / "server.out").exists():
             tail = (srec_home / "server.out").read_text(errors="replace")[-1200:]
             print(f"⚠ rust-srec đã dừng (mã thoát {proc.poll()}). Log cuối:\n{tail}", flush=True)
-        proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent, proxy_url=proxy_url)
+        proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent, proxy_url=proxy_url, bigo_cookie=bigo_cookie)
         for u in ids:
             add_streamer(u, args.port, priority="HIGH")
         for u in scan_state["auto"]:
@@ -890,6 +894,7 @@ def main():
     ap.add_argument("--proxy-url", default="", help="Proxy URL (vd http://user:pass@127.0.0.1:8888; mặc định đọc từ env PROXY_URL)")
     ap.add_argument("--cf-proxy-host", default="", help="Cloudflare Tunnel TCP hostname (vd proxy.tamanhluxury.com; đọc từ env CF_PROXY_HOST)")
     ap.add_argument("--cf-proxy-port", type=int, default=8888, help="Cổng cục bộ cho cloudflared access tcp")
+    ap.add_argument("--bigo-cookie", default="", help="Cookie đăng nhập Bigo (uniqid=...; mặc định đọc từ env BIGO_COOKIE)")
     args = ap.parse_args()
 
     signal.signal(signal.SIGTERM, _on_signal)
