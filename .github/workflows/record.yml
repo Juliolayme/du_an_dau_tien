@@ -78,6 +78,9 @@ jobs:
           chmod +x "$WORK_DIR/bin/rust-srec"
 
       - name: Ghi hình livestream (.flv)
+        env:
+          CF_PROXY_HOST: ${{ secrets.CF_PROXY_HOST }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
         run: |
           AUTO_ARGS=""
           if [ "${{ inputs.auto_pick }}" = "true" ]; then

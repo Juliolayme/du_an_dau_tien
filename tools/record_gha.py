@@ -15,10 +15,12 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -375,7 +377,50 @@ def healthy(port: int) -> bool:
         return False
 
 
-def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: int) -> subprocess.Popen:
+def _parse_proxy_config(proxy_url: str) -> dict | None:
+    if not proxy_url or not proxy_url.strip():
+        return None
+    u = urllib.parse.urlparse(proxy_url.strip())
+    if not u.scheme or not u.hostname:
+        return None
+    base = f"{u.scheme}://{u.hostname}" + (f":{u.port}" if u.port else "")
+    cfg: dict = {"enabled": True, "url": base}
+    if u.username:
+        cfg["username"] = urllib.parse.unquote(u.username)
+    if u.password:
+        cfg["password"] = urllib.parse.unquote(u.password)
+    return cfg
+
+
+def start_cf_proxy_tunnel(cf_host: str, local_port: int = 8888) -> subprocess.Popen | None:
+    if not cf_host or not cf_host.strip():
+        return None
+    cf_bin = shutil.which("cloudflared")
+    if not cf_bin:
+        cf_bin = "/tmp/cloudflared"
+        if not os.path.exists(cf_bin):
+            print("Đang tải cloudflared để mở kết nối tới proxy...", flush=True)
+            subprocess.run(
+                ["curl", "-sSL", "-o", cf_bin,
+                 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
+                check=True,
+            )
+            os.chmod(cf_bin, 0o755)
+    proc = subprocess.Popen(
+        [cf_bin, "access", "tcp", "--hostname", cf_host.strip(), "--url", f"127.0.0.1:{local_port}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(30):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", local_port)) == 0:
+                print(f"[PROXY] Đã mở Cloudflare TCP tunnel: {cf_host} -> 127.0.0.1:{local_port}", flush=True)
+                return proc
+        time.sleep(0.5)
+    proc.terminate()
+    raise SystemExit(f"Không mở được Cloudflare TCP tunnel tới {cf_host} trên cổng {local_port}")
+
+
+def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: int, proxy_url: str = "") -> subprocess.Popen:
     home.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(
@@ -386,7 +431,12 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
         DATABASE_URL=f"sqlite:{home.as_posix()}/srec.db?mode=rwc",
         LOG_DIR=str(home / "logs"),
         OUTPUT_DIR=str(out_dir),
+        NO_PROXY="127.0.0.1,localhost",
     )
+    if proxy_url and proxy_url.strip():
+        env["HTTP_PROXY"] = proxy_url.strip()
+        env["HTTPS_PROXY"] = proxy_url.strip()
+        env["ALL_PROXY"] = proxy_url.strip()
     log_fh = open(home / "server.out", "ab")
     proc = subprocess.Popen([str(exe)], cwd=str(home), env=env, stdout=log_fh, stderr=subprocess.STDOUT)
     for _ in range(40):
@@ -396,7 +446,11 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
     else:
         tail = (home / "server.out").read_text(errors="replace")[-2000:]
         raise SystemExit(f"rust-srec không khởi động được:\n{tail}")
-    api("PATCH", "/config/global", port, json={"max_concurrent_downloads": max_concurrent})
+    patch_cfg: dict = {"max_concurrent_downloads": max_concurrent}
+    pcfg = _parse_proxy_config(proxy_url)
+    if pcfg:
+        patch_cfg["proxy_config"] = pcfg
+    api("PATCH", "/config/global", port, json=patch_cfg)
     return proc
 
 
@@ -452,6 +506,14 @@ def run_record(args, merge_during: bool = False):
     t0 = time.time()
     deadline = t0 + max(args.record_hours, 0.01) * 3600
     proc = None
+    cf_host = (args.cf_proxy_host or os.environ.get("CF_PROXY_HOST") or "").strip()
+    proxy_url = (args.proxy_url or os.environ.get("PROXY_URL") or "").strip()
+    if cf_host and not proxy_url:
+        proxy_url = f"http://127.0.0.1:{args.cf_proxy_port}"
+    cf_proc = start_cf_proxy_tunnel(cf_host, args.cf_proxy_port) if cf_host else None
+    if proxy_url:
+        pu = urllib.parse.urlparse(proxy_url)
+        print(f"[PROXY] Đang định tuyến rust-srec qua {pu.scheme}://{pu.hostname}:{pu.port}", flush=True)
 
     # --- Theo dõi khán giả & tự tìm acc bù (khi --auto-pick) ---
     view_history: dict[str, list[tuple[float, int]]] = {}
@@ -532,7 +594,7 @@ def run_record(args, merge_during: bool = False):
     def grab_probe_frames(rooms: list[dict], seconds: int = 25, batch: int = 8):
         home = srec_home.parent / "probe"
         shutil.rmtree(home, ignore_errors=True)
-        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch)
+        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch, proxy_url=proxy_url)
         try:
             for i in range(0, len(rooms), batch):
                 sids = []
@@ -655,7 +717,7 @@ def run_record(args, merge_during: bool = False):
         if proc is not None and (srec_home / "server.out").exists():
             tail = (srec_home / "server.out").read_text(errors="replace")[-1200:]
             print(f"⚠ rust-srec đã dừng (mã thoát {proc.poll()}). Log cuối:\n{tail}", flush=True)
-        proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent)
+        proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent, proxy_url=proxy_url)
         for u in ids:
             add_streamer(u, args.port, priority="HIGH")
         for u in scan_state["auto"]:
@@ -739,6 +801,7 @@ def run_record(args, merge_during: bool = False):
     finally:
         print("\n[RECORD] Dừng rust-srec...", flush=True)
         stop_srec(proc)
+        stop_srec(cf_proc)
         time.sleep(3)
         # Xóa file .flv rỗng < 10 KB trước khi đóng gói chuyển sang job merge
         kept = 0
@@ -804,6 +867,9 @@ def main():
     ap.add_argument("--min-conf", type=float, default=0.45)
     ap.add_argument("--recheck-hours", type=float, default=3.0)
     ap.add_argument("--fail-fast-min", type=float, default=12.0, help="Tự dừng sớm nếu IP bị Bigo chặn liên tục N phút (0 = tắt)")
+    ap.add_argument("--proxy-url", default="", help="Proxy URL (vd http://user:pass@127.0.0.1:8888; mặc định đọc từ env PROXY_URL)")
+    ap.add_argument("--cf-proxy-host", default="", help="Cloudflare Tunnel TCP hostname (vd proxy.tamanhluxury.com; đọc từ env CF_PROXY_HOST)")
+    ap.add_argument("--cf-proxy-port", type=int, default=8888, help="Cổng cục bộ cho cloudflared access tcp")
     args = ap.parse_args()
 
     signal.signal(signal.SIGTERM, _on_signal)
