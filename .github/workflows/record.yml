@@ -54,7 +54,7 @@ jobs:
       p4: ${{ steps.split_raw.outputs.p4 }}
       p5: ${{ steps.split_raw.outputs.p5 }}
     env:
-      SREC_RELEASE: rust-srec-v0.9.0
+      SREC_RELEASE: rust-srec-v0.9.3
       WORK_DIR: /tmp/bigo_gha
     steps:
       - uses: actions/checkout@v4
