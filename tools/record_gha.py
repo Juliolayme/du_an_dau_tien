@@ -28,7 +28,15 @@ from zoneinfo import ZoneInfo
 import requests
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-SEG = re.compile(r"(.+?)-(\d{8}-\d{6})-(.*)\.flv$", re.S)
+SEG = re.compile(r"(.+?)-(\d{8}-\d{6})-(.*)\.(flv|ts)$", re.S | re.I)
+
+
+def find_raw_segments(raw_dir: Path) -> list[str]:
+    out = []
+    for ext in ("*.flv", "*.ts"):
+        out.extend(glob.glob(str(raw_dir / ext)))
+        out.extend(glob.glob(str(raw_dir / "*" / ext)))
+    return sorted(set(out))
 STOP_REQUESTED = False
 
 
@@ -161,7 +169,7 @@ class Merger:
         """Gom các đoạn .flv thành từng phiên live.
         Khi `use_duration=True`, tính thời điểm kết thúc bằng `start_time + ffprobe_duration`
         nên hoạt động chính xác ngay cả sau khi chuyển `.flv` qua GitHub Actions Artifact (bị reset mtime)."""
-        raw_files = sorted(glob.glob(str(self.raw_dir / "*.flv")))
+        raw_files = find_raw_segments(self.raw_dir)
         info_map = {}
         if use_duration and raw_files:
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as ex:
@@ -284,7 +292,7 @@ class Merger:
             dest = self.raw_dir / "failed"
 
         for f, *_ in part:
-            for x in (f, f[:-4] + ".jpg"):
+            for x in (f, os.path.splitext(f)[0] + ".jpg"):
                 if not os.path.exists(x):
                     continue
                 if dest:
@@ -322,8 +330,10 @@ class Merger:
         return done
 
     def make_zips(self, zip_dir: Path, part_gb: float = 1.8, delete_after: bool = True) -> list[Path]:
-        files = sorted(glob.glob(str(self.save_dir / "*.mp4"))) + sorted(
-            glob.glob(str(self.raw_dir / "failed" / "*.flv"))
+        files = (
+            sorted(glob.glob(str(self.save_dir / "*.mp4")))
+            + sorted(glob.glob(str(self.raw_dir / "failed" / "*.flv")))
+            + sorted(glob.glob(str(self.raw_dir / "failed" / "*.ts")))
         )
         if not files:
             return []
@@ -348,7 +358,7 @@ class Merger:
             zips.append(z)
             if delete_after:
                 for f in part:
-                    if f.endswith((".mp4", ".flv")) and os.path.exists(f):
+                    if f.endswith((".mp4", ".flv", ".ts")) and os.path.exists(f):
                         os.remove(f)
         return zips
 
@@ -778,7 +788,7 @@ def run_record(args, merge_during: bool = False):
             used = dir_size_gb(save_dir)
             free_gb = shutil.disk_usage(save_dir).free / 1e9
             left = max(int(deadline - time.time()), 0)
-            flv_cnt = len(glob.glob(str(raw_dir / "*.flv")))
+            flv_cnt = len(find_raw_segments(raw_dir))
             live, errs = [], set()
             try:
                 all_s = streamers(args.port)
@@ -837,14 +847,14 @@ def run_record(args, merge_during: bool = False):
         stop_srec(proc)
         stop_srec(cf_proc)
         time.sleep(3)
-        # Xóa file .flv rỗng < 10 KB trước khi đóng gói chuyển sang job merge
+        # Xóa file đoạn rỗng < 10 KB trước khi đóng gói chuyển sang job merge
         kept = 0
-        for f in glob.glob(str(raw_dir / "*.flv")):
+        for f in find_raw_segments(raw_dir):
             if os.path.getsize(f) < 10_000:
                 os.remove(f)
             else:
                 kept += 1
-        print(f"[RECORD] Hoàn tất: còn {kept} file .flv hợp lệ ({dir_size_gb(raw_dir):.2f} GB).", flush=True)
+        print(f"[RECORD] Hoàn tất: còn {kept} file video thô (.flv/.ts) hợp lệ ({dir_size_gb(raw_dir):.2f} GB).", flush=True)
         if merger:
             merger.cleanup()
 
@@ -852,8 +862,8 @@ def run_record(args, merge_during: bool = False):
 def run_merge(args):
     save_dir = Path(args.save_dir)
     raw_dir = save_dir / "raw"
-    flvs = sorted(glob.glob(str(raw_dir / "*.flv")))
-    print(f"[MERGE] Tìm thấy {len(flvs)} đoạn .flv cần gộp (workers={args.workers})...", flush=True)
+    flvs = find_raw_segments(raw_dir)
+    print(f"[MERGE] Tìm thấy {len(flvs)} đoạn video thô (.flv/.ts) cần gộp (workers={args.workers})...", flush=True)
     merger = Merger(save_dir=save_dir, workers=args.workers)
     try:
         t0 = time.time()

@@ -106,7 +106,10 @@ jobs:
           import glob, os, shutil
           raw_dir = "/tmp/bigo_gha/records/raw"
           parts_root = "/tmp/bigo_gha/raw_parts"
-          files = sorted(glob.glob(f"{raw_dir}/*.flv"))
+          files = sorted(
+              glob.glob(f"{raw_dir}/*.flv") + glob.glob(f"{raw_dir}/*.ts")
+              + glob.glob(f"{raw_dir}/*/*.flv") + glob.glob(f"{raw_dir}/*/*.ts")
+          )
           max_bytes = int(9.5 * 1e9)
           part_idx, cur_bytes = 1, 0
           used = set()
@@ -127,26 +130,26 @@ jobs:
           print(f"Đã chia {len(files)} file .flv vào {len(used)} gói.")
           EOF
 
-      - name: Đẩy gói .flv tạm #1
+      - name: Đẩy gói video thô tạm #1
         if: always() && steps.split_raw.outputs.p1 == 'true'
         uses: actions/upload-artifact@v4
-        with: { name: "bigo-raw-${{ github.run_id }}-part1", path: "/tmp/bigo_gha/raw_parts/part_1/*.flv", retention-days: 1, compression-level: 0 }
-      - name: Đẩy gói .flv tạm #2
+        with: { name: "bigo-raw-${{ github.run_id }}-part1", path: "/tmp/bigo_gha/raw_parts/part_1/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #2
         if: always() && steps.split_raw.outputs.p2 == 'true'
         uses: actions/upload-artifact@v4
-        with: { name: "bigo-raw-${{ github.run_id }}-part2", path: "/tmp/bigo_gha/raw_parts/part_2/*.flv", retention-days: 1, compression-level: 0 }
-      - name: Đẩy gói .flv tạm #3
+        with: { name: "bigo-raw-${{ github.run_id }}-part2", path: "/tmp/bigo_gha/raw_parts/part_2/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #3
         if: always() && steps.split_raw.outputs.p3 == 'true'
         uses: actions/upload-artifact@v4
-        with: { name: "bigo-raw-${{ github.run_id }}-part3", path: "/tmp/bigo_gha/raw_parts/part_3/*.flv", retention-days: 1, compression-level: 0 }
-      - name: Đẩy gói .flv tạm #4
+        with: { name: "bigo-raw-${{ github.run_id }}-part3", path: "/tmp/bigo_gha/raw_parts/part_3/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #4
         if: always() && steps.split_raw.outputs.p4 == 'true'
         uses: actions/upload-artifact@v4
-        with: { name: "bigo-raw-${{ github.run_id }}-part4", path: "/tmp/bigo_gha/raw_parts/part_4/*.flv", retention-days: 1, compression-level: 0 }
-      - name: Đẩy gói .flv tạm #5
+        with: { name: "bigo-raw-${{ github.run_id }}-part4", path: "/tmp/bigo_gha/raw_parts/part_4/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #5
         if: always() && steps.split_raw.outputs.p5 == 'true'
         uses: actions/upload-artifact@v4
-        with: { name: "bigo-raw-${{ github.run_id }}-part5", path: "/tmp/bigo_gha/raw_parts/part_5/*.flv", retention-days: 1, compression-level: 0 }
+        with: { name: "bigo-raw-${{ github.run_id }}-part5", path: "/tmp/bigo_gha/raw_parts/part_5/*", retention-days: 1, compression-level: 0 }
 
   # ===== JOB 2: ĐỢI JOB 1 XONG -> XÓA RAW ARTIFACT -> GỘP SONG SONG -> LƯU MP4 (≤ 9.5 GB/gói) =====
   merge:
@@ -215,7 +218,11 @@ jobs:
                   for i in range(1, 6):
                       out.write(f"p{i}=false\n")
           else:
-              files = sorted(glob.glob("/tmp/bigo_merge/records/*.mp4")) + sorted(glob.glob("/tmp/bigo_merge/records/raw/failed/*.flv"))
+              files = (
+                  sorted(glob.glob("/tmp/bigo_merge/records/*.mp4"))
+                  + sorted(glob.glob("/tmp/bigo_merge/records/raw/failed/*.flv"))
+                  + sorted(glob.glob("/tmp/bigo_merge/records/raw/failed/*.ts"))
+              )
               parts_root = "/tmp/bigo_merge/mp4_parts"
               max_bytes = int(9.5 * 1e9)
               part_idx, cur_bytes = 1, 0
