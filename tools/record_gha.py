@@ -465,7 +465,7 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
             print(f"[PROXY TEST] lỗi: {e!r}", flush=True)
     api("PATCH", "/config/global", port, json=patch_cfg)
     if bigo_cookie and bigo_cookie.strip():
-        api("PATCH", "/config/platforms/platform-bigo", port, json={"cookies": bigo_cookie.strip()})
+        api("PUT", "/config/platforms/platform-bigo", port, json={"cookies": bigo_cookie.strip()})
         print("[AUTH] Đã nạp BIGO_COOKIE cho platform-bigo.", flush=True)
     return proc
 
