@@ -663,6 +663,7 @@ def run_record(args, merge_during: bool = False):
 
     next_track = 0.0
     next_scan = 0.0
+    blocked_since: float | None = None
     try:
         ensure_running()
         while not STOP_REQUESTED:
@@ -706,6 +707,23 @@ def run_record(args, merge_during: bool = False):
             if time.time() >= deadline:
                 print("Hết thời gian ghi (record_hours).", flush=True)
                 break
+            is_ip_blocked = (
+                flv_cnt == 0
+                and not live
+                and any(("authentication" in e.lower() or "rate_limited" in e.lower()) for e in errs)
+            )
+            if is_ip_blocked:
+                blocked_since = blocked_since or time.time()
+                blocked_min = (time.time() - blocked_since) / 60
+                if args.fail_fast_min > 0 and blocked_min >= args.fail_fast_min:
+                    print(
+                        f"⛔ IP runner bị Bigo chặn liên tục ({blocked_min:.0f} phút: authentication/rate_limited, 0 .flv) "
+                        "-> tự dừng sớm để không tốn phút GitHub Actions.",
+                        flush=True,
+                    )
+                    break
+            else:
+                blocked_since = None
             if used >= args.max_output_gb:
                 print(f"Đạt giới hạn dung lượng ({used:.2f} GB >= {args.max_output_gb:.1f} GB), dừng ghi.", flush=True)
                 break
@@ -785,6 +803,7 @@ def main():
     ap.add_argument("--min-audience", type=float, default=40.0)
     ap.add_argument("--min-conf", type=float, default=0.45)
     ap.add_argument("--recheck-hours", type=float, default=3.0)
+    ap.add_argument("--fail-fast-min", type=float, default=12.0, help="Tự dừng sớm nếu IP bị Bigo chặn liên tục N phút (0 = tắt)")
     args = ap.parse_args()
 
     signal.signal(signal.SIGTERM, _on_signal)
