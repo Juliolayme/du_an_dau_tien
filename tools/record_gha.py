@@ -455,6 +455,14 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
             create_body["password"] = pcfg["password"]
         saved = api("POST", "/proxies", port, json=create_body)
         patch_cfg["proxy_route"] = {"kind": "proxy", "id": saved["id"]}
+        try:
+            t_res = api("POST", "/proxies/test", port, json={
+                "proxy_id": saved["id"],
+                "target_url": "https://ta.bigo.tv/official_website/OUserCenter/getUserInfoStudio?bigoId=1110178289",
+            })
+            print(f"[PROXY TEST] {t_res}", flush=True)
+        except Exception as e:
+            print(f"[PROXY TEST] lỗi: {e!r}", flush=True)
     api("PATCH", "/config/global", port, json=patch_cfg)
     return proc
 
@@ -805,6 +813,13 @@ def run_record(args, merge_during: bool = False):
                 time.sleep(1)
     finally:
         print("\n[RECORD] Dừng rust-srec...", flush=True)
+        if (srec_home / "server.out").exists():
+            lines = [l for l in (srec_home / "server.out").read_text(errors="replace").splitlines()
+                     if any(k in l for k in ("WARN", "ERROR", "bigo", "proxy", "Proxy", "auth"))]
+            if lines:
+                print("=== rust-srec diagnostic log (last 15) ===", flush=True)
+                for l in lines[-15:]:
+                    print(" ", l[:220], flush=True)
         stop_srec(proc)
         stop_srec(cf_proc)
         time.sleep(3)
