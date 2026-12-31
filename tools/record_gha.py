@@ -465,8 +465,18 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
             print(f"[PROXY TEST] lỗi: {e!r}", flush=True)
     api("PATCH", "/config/global", port, json=patch_cfg)
     if bigo_cookie and bigo_cookie.strip():
-        api("PUT", "/config/platforms/platform-bigo", port, json={"cookies": bigo_cookie.strip()})
-        print("[AUTH] Đã nạp BIGO_COOKIE cho platform-bigo.", flush=True)
+        prof = api("POST", "/credentials/profiles", port, json={
+            "platform_id": "platform-bigo",
+            "label": "bigo-account",
+            "enabled": True,
+            "material": {"cookies": bigo_cookie.strip()},
+        })
+        plat = api("GET", "/config/platforms/platform-bigo", port)
+        plat["credential_selection"] = json.dumps({"mode": "fixed", "credential_id": prof["id"]})
+        plat.pop("cookies", None)
+        plat.pop("proxy_config", None)
+        api("PUT", "/config/platforms/platform-bigo", port, json=plat)
+        print("[AUTH] Đã nạp BIGO_COOKIE (credential profile) cho platform-bigo.", flush=True)
     return proc
 
 
