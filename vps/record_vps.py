@@ -11,7 +11,6 @@
 import argparse
 import array
 import datetime
-import glob
 import json
 import math
 import os
@@ -33,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import review_store as rs  # noqa: E402
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-SEG = re.compile(r"(.+?)-(\d{8}-\d{6})-(.*)\.flv$", re.S)
+SEG = re.compile(r"(.+?)-(\d{8}-\d{6})-(.*)\.(?:flv|ts)$", re.S | re.I)
 STOP_REQUESTED = False
 
 
@@ -160,7 +159,8 @@ def segment_info(f: str) -> dict | None:
         if dur < 1 or not v.get("width"):
             return None
         # Thứ tự luồng cũng phải giống vì concat demuxer ghép theo số thứ tự
-        key = tuple((x["codec_name"], x.get("width"), x.get("height"), x.get("sample_rate"), x.get("channels")) for x in ss)
+        # .flv và .ts khác mốc thời gian, nối chung sẽ sai thời lượng nên tách nhóm
+        key = (os.path.splitext(f)[1].lower(), *((x["codec_name"], x.get("width"), x.get("height"), x.get("sample_rate"), x.get("channels")) for x in ss))
         return {"file": f, "dur": dur, "key": key, "codec": v["codec_name"], "res": f'{v["width"]}x{v["height"]}'}
     except (ValueError, KeyError, StopIteration):
         return None
@@ -307,7 +307,7 @@ def merge_session(session, u: str, nick: str, raw_dir: Path, out_dir: Path, tmp_
         elif n == 1:
             store.count_video()
         for x in g:
-            for f in (x["file"], x["file"][:-4] + ".jpg"):
+            for f in (x["file"], os.path.splitext(x["file"])[0] + ".jpg"):
                 if os.path.exists(f):
                     os.remove(f)
         log(f"✓ Gộp {out.name} ({len(g)} đoạn, {how}, {secs / 60:.1f}p, {took:.0f}s)")
@@ -488,7 +488,7 @@ class VPSPipeline:
 
     def sessions_by_user(self):
         segs = {}
-        for f in glob.glob(str(self.raw_dir / "*.flv")):
+        for f in rs.raw_segments(self.raw_dir):
             m = SEG.match(os.path.basename(f))
             if m:
                 segs.setdefault(m.group(1).lower(), []).append(
@@ -618,7 +618,7 @@ def streamers(port: int) -> list[dict]:
 def recording_names(raw_dir: Path, within_sec: int = 120) -> set[str]:
     """ID (chữ thường) có file .flv vừa được ghi thêm, tức là phiên đang ghi."""
     out, now = set(), time.time()
-    for f in Path(raw_dir).glob("*.flv"):
+    for f in map(Path, rs.raw_segments(raw_dir)):
         m = SEG.match(f.name)
         try:
             if m and now - f.stat().st_mtime < within_sec:
@@ -752,7 +752,7 @@ def main():
     pipe = VPSPipeline(args)
 
     # Gộp & đẩy nốt file còn tồn từ lần tắt trước (nếu có)
-    leftover_flv = glob.glob(str(pipe.raw_dir / "*.flv"))
+    leftover_flv = rs.raw_segments(pipe.raw_dir)
     if leftover_flv:
         print(f"[VPS] Phát hiện {len(leftover_flv)} file .flv tồn đọng -> gộp luôn...", flush=True)
         pipe.merge_ready(final=True)
@@ -801,7 +801,7 @@ def main():
 
             free_gb = shutil.disk_usage(pipe.work_dir).free / 1e9
             live = [s["name"] for s in streamers(args.port) if s.get("state") == "LIVE"]
-            flv_cnt = len(glob.glob(str(pipe.raw_dir / "*.flv")))
+            flv_cnt = len(rs.raw_segments(pipe.raw_dir))
             print(
                 f"[{datetime.datetime.now(VN):%H:%M:%S}] LIVE ({len(live)}): {', '.join(live) or '-'} | "
                 f"trống: {free_gb:.1f} GB | .flv: {flv_cnt} | hàng đợi xử lý: {pipe.job_queue.qsize()}",

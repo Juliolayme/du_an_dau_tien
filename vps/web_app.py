@@ -9,7 +9,6 @@ Chạy chung 1 tiến trình nhẹ (~40-60 MB RAM):
 """
 import collections
 import datetime
-import glob
 import hashlib
 import hmac
 import json
@@ -298,7 +297,7 @@ class Manager:
             s = srec_map.get(k, {})
             m = self.meta.get(k, {})
             flvs = [
-                f for f in glob.glob(str(self.raw_dir / "*.flv"))
+                f for f in rs.raw_segments(self.raw_dir)
                 if re.match(re.escape(u) + r"-\d{8}-\d{6}-", os.path.basename(f), re.I)
             ]
             raw_mb = round(sum(os.path.getsize(f) for f in flvs) / 1e6, 1)
@@ -371,7 +370,7 @@ class Manager:
     def _sessions_by_user(self):
         gap = int(self.settings["gap_sec"])
         segs = {}
-        for f in glob.glob(str(self.raw_dir / "*.flv")):
+        for f in rs.raw_segments(self.raw_dir):
             m = rv.SEG.match(os.path.basename(f))
             if m:
                 segs.setdefault(m.group(1).lower(), []).append(
@@ -581,7 +580,7 @@ class Manager:
             "live_count": sum(1 for s in s_list if s["state"] == "LIVE"),
             "enabled_count": sum(1 for s in s_list if s["enabled"]),
             "total_streamers": len(s_list),
-            "raw_flv_count": len(glob.glob(str(self.raw_dir / "*.flv"))),
+            "raw_flv_count": len(rs.raw_segments(self.raw_dir)),
             "today": day,
             "processing": self.processing_status(day),
             "ram_used_gb": ram_used,

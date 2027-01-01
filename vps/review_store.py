@@ -72,6 +72,11 @@ def hold_reason(videos: int, open_sessions: int, gb: float, max_videos: int, max
     return ""
 
 
+def raw_segments(raw_dir) -> list[str]:
+    """Các đoạn ghi trong raw/: .flv (luồng app) và .ts (luồng web của rust-srec v0.9.3)."""
+    return sorted(str(p) for p in Path(raw_dir).iterdir() if p.suffix.lower() in (".flv", ".ts"))
+
+
 class DiskGuard:
     """Tạm ngừng khi ổ đĩa sắp đầy; chỉ ghi lại khi rộng thêm 1 GB VÀ hàng đợi ghép đã giảm, để không bật/tắt liên tục."""
 
@@ -182,7 +187,7 @@ class ReviewStore:
             self.db.execute("BEGIN")
             # Liệt kê trong lock để 2 luồng gọi cùng lúc không đếm trùng file vừa bị xoá
             files = {}
-            for p in Path(raw_dir).glob("*.flv"):
+            for p in map(Path, raw_segments(raw_dir)):
                 try:
                     st = p.stat()
                     files[p.name] = (st.st_size, st.st_mtime)

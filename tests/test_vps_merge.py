@@ -33,8 +33,8 @@ class Env:
         self.store = rs.ReviewStore(tmp)
         self.done, self.logs, self.session = [], [], []
 
-    def add(self, i, **kw):
-        f = self.raw / f"u-20260102-1000{i:02d}-it's live.flv"
+    def add(self, i, ext="flv", **kw):
+        f = self.raw / f"u-20260102-1000{i:02d}-it's live.{ext}"
         flv(f, **kw)
         self.session.append((datetime.datetime(2026, 1, 2, 10, 0, i), str(f), "it's live"))
 
@@ -43,7 +43,7 @@ class Env:
                                 self.logs.append, lambda *a: self.done.append(a))
 
     def left(self):
-        return len(list(self.raw.glob("*.flv")))
+        return len(rs.raw_segments(self.raw))
 
 
 @pytest.fixture
@@ -192,3 +192,12 @@ def test_waiting_flv_ignores_live_sessions(env):
     live = env.raw / "v-20260102-100000-x.flv"
     live.write_bytes(b"x")
     assert rv.waiting_flv({"u": [env.session], "v": [[(None, str(live), "")]]}, 5) == (2, 1)
+
+
+def test_ts_and_flv_are_merged_separately_with_correct_duration(env, calls):
+    for i, ext in enumerate(("flv", "ts", "flv", "ts", "ts")):
+        env.add(i, ext=ext)
+    assert rv.recording_names(env.raw) == {"u"} and env.left() == 5
+    assert env.merge() and env.left() == 0
+    assert all("copy" in c[0] for c in calls)
+    assert [decode_check(d[0])[1] for d in env.done] == [pytest.approx(6, abs=0.5), pytest.approx(4, abs=0.5)]
