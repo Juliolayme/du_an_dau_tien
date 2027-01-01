@@ -111,3 +111,24 @@ def test_mixed_flv_and_ts_keep_correct_duration(rg, tmp_path):
     assert rg.media_info(str(tmp_path / "out.mp4"))[1] == pytest.approx(9, abs=0.6)
     assert not list(Path(m.tmp_dir).glob("remux_*"))
     m.cleanup()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="cần ffmpeg")
+def test_web_frame_reads_one_picture_from_hls(rg, monkeypatch, tmp_path):
+    import functools
+    import http.server
+    import threading
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=180x320:r=10:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-f", "hls", str(tmp_path / "l.m3u8")], check=True)
+    h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    data, sent = {"hls_src": f"http://127.0.0.1:{srv.server_port}/l.m3u8"}, {}
+    monkeypatch.setattr(rg.requests, "post", lambda url, **k: sent.update(k) or types.SimpleNamespace(json=lambda: {"data": data}))
+    try:
+        assert rg.web_frame("a", tmp_path / "a.jpg", "x=1; uniqid=abc; y=2")
+        assert sent["headers"]["Cookie"] == "uniqid=abc"  # chỉ gửi đúng phần cần
+        data["hls_src"] = ""
+        assert not rg.web_frame("b", tmp_path / "b.jpg", "uniqid=abc")
+    finally:
+        srv.shutdown()

@@ -431,6 +431,7 @@ def _parse_proxy_config(proxy_url: str) -> dict | None:
 
 PROFILE_API = "https://ta.bigo.tv/official_website/OUserCenter/getUserInfoStudio"
 SIGNED_OUT_CODE = 700001  # mã Bigo trả về khi cookie không còn đăng nhập
+STUDIO_API = "https://ta.bigo.tv/official_website/studio/getInternalStudioInfo"
 ACCOUNT_API = "https://ta.bigo.tv/official_website/usercenter/getUserInfo"
 
 
@@ -470,13 +471,37 @@ def proxy_works(proxy_url: str, tries: int = 3) -> bool:
     return False
 
 
-def cookie_signed_in(cookie: str, proxy_url: str = "") -> bool | None:
-    """True/False: cookie còn/hết đăng nhập; None: không kiểm tra được."""
+def _proxies(proxy_url: str) -> dict | None:
+    return {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
+
+def _web_headers(cookie: str) -> dict:
     m = re.search(r"uniqid=([^;\s]+)", cookie)
     value = f"uniqid={m.group(1)}" if m else cookie if "=" in cookie else f"uniqid={cookie}"
+    return {"User-Agent": "Mozilla/5.0", "Origin": "https://www.bigo.tv", "Referer": "https://www.bigo.tv/", "Cookie": value}
+
+
+def web_frame(bigo_id: str, img: Path, cookie: str, proxy_url: str = "") -> bool:
+    """Lấy 1 khung hình đang live thẳng từ luồng web (cần cookie còn đăng nhập), nhanh hơn ghi thử bằng rust-srec."""
     try:
-        r = requests.get(ACCOUNT_API, timeout=20, proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None, headers={
-            "User-Agent": "Mozilla/5.0", "Origin": "https://www.bigo.tv", "Referer": "https://www.bigo.tv/", "Cookie": value})
+        d = requests.post(STUDIO_API, data={"siteId": bigo_id, "verify": ""}, timeout=15,
+                          headers=_web_headers(cookie), proxies=_proxies(proxy_url)).json().get("data") or {}
+        url = d.get("hls_src") or ""
+        if not url.startswith("http"):
+            return False
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-user_agent", "Mozilla/5.0", "-referer", "https://www.bigo.tv/",
+             *(["-http_proxy", proxy_url] if proxy_url else []),
+             "-i", url, "-frames:v", "1", "-vf", "scale=360:-2", str(img)], capture_output=True, timeout=40)
+    except Exception:
+        return False
+    return img.exists() and img.stat().st_size > 0
+
+
+def cookie_signed_in(cookie: str, proxy_url: str = "") -> bool | None:
+    """True/False: cookie còn/hết đăng nhập; None: không kiểm tra được."""
+    try:
+        r = requests.get(ACCOUNT_API, timeout=20, proxies=_proxies(proxy_url), headers=_web_headers(cookie))
         code = r.json().get("code")
     except Exception:
         return None
@@ -523,7 +548,7 @@ def start_cf_proxy_tunnel(cf_host: str, local_port: int = 8888) -> subprocess.Po
     raise SystemExit(f"Không mở được Cloudflare TCP tunnel tới {cf_host} trên cổng {local_port}")
 
 
-def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: int, proxy_url: str = "", bigo_cookie: str = "") -> subprocess.Popen:
+def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: int, proxy_url: str = "", bigo_cookie: str = "", web_only: bool = False) -> subprocess.Popen:
     home.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(
@@ -576,6 +601,8 @@ def start_srec(exe: Path, port: int, home: Path, out_dir: Path, max_concurrent: 
         })
         plat = api("GET", "/config/platforms/platform-bigo", port)
         plat["credential_selection"] = json.dumps({"mode": "fixed", "credential_id": prof["id"]})
+        if web_only:  # bỏ luồng kiểu app: trên máy GitHub nó chỉ làm mỗi lần bắt đầu ghi phải chờ hết giờ
+            plat["platform_specific_config"] = json.dumps({"native_stream": False})
         plat.pop("cookies", None)
         plat.pop("proxy_config", None)
         api("PUT", "/config/platforms/platform-bigo", port, json=plat)
@@ -656,6 +683,7 @@ def run_record(args, merge_during: bool = False) -> int:
         annotate("warning", "BIGO_COOKIE đã hết đăng nhập. Hãy đăng nhập lại bigo.tv, lấy uniqid mới và cập nhật secret.")
     elif signed_in:
         print("[AUTH] BIGO_COOKIE còn đăng nhập.", flush=True)
+    web_only = bool(signed_in and not proxy_url and os.environ.get("GITHUB_ACTIONS"))
 
     # --- Theo dõi khán giả & tự tìm acc bù (khi --auto-pick) ---
     view_history: dict[str, list[tuple[float, int]]] = {}
@@ -734,9 +762,21 @@ def run_record(args, merge_during: bool = False) -> int:
         return round(score, 1), round(growth * 100), round(keep * 100)
 
     def grab_probe_frames(rooms: list[dict], seconds: int = 25, batch: int = 8):
+        frame_dir = srec_home.parent / "scan_frames"
+        shutil.rmtree(frame_dir, ignore_errors=True)
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        if signed_in:
+            def grab(r):
+                img = frame_dir / f"{r['bigo_id']}.jpg"
+                return str(img) if web_frame(r["bigo_id"], img, bigo_cookie, proxy_url) else None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                for r, frame in zip(rooms, ex.map(grab, rooms)):
+                    r["frame"] = frame
+            return
         home = srec_home.parent / "probe"
         shutil.rmtree(home, ignore_errors=True)
-        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch, proxy_url=proxy_url, bigo_cookie=bigo_cookie)
+        p_probe = start_srec(Path(args.srec), probe_port, home, home / "out", batch, proxy_url=proxy_url, bigo_cookie=bigo_cookie, web_only=web_only)
         try:
             for i in range(0, len(rooms), batch):
                 sids = []
@@ -751,8 +791,6 @@ def run_record(args, merge_during: bool = False) -> int:
                 time.sleep(4)
         finally:
             stop_srec(p_probe)
-        frame_dir = srec_home.parent / "scan_frames"
-        frame_dir.mkdir(parents=True, exist_ok=True)
         for r in rooms:
             r["frame"] = None
             pat = f"{r['bigo_id']}-*"
@@ -863,7 +901,7 @@ def run_record(args, merge_during: bool = False) -> int:
         if proc is not None and (srec_home / "server.out").exists():
             tail = (srec_home / "server.out").read_text(errors="replace")[-1200:]
             print(f"⚠ rust-srec đã dừng (mã thoát {proc.poll()}). Log cuối:\n{tail}", flush=True)
-        proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent, proxy_url=proxy_url, bigo_cookie=bigo_cookie)
+        proc = start_srec(Path(args.srec), args.port, srec_home, raw_dir, args.max_concurrent, proxy_url=proxy_url, bigo_cookie=bigo_cookie, web_only=web_only)
         for u in ids:
             add_streamer(u, args.port, priority="HIGH")
         for u in scan_state["auto"]:
