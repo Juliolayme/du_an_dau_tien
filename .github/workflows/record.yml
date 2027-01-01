@@ -4,42 +4,57 @@ on:
   workflow_dispatch:
     inputs:
       record_hours:
-        description: "Số giờ ghi (tối đa ~5.3 giờ do giới hạn 6 giờ của GitHub Actions)"
+        description: "Số giờ ghi (ví dụ 0.05 = 3 phút để test nhanh; tối đa 5.5 giờ)"
         required: false
         default: "5.0"
       max_output_gb:
-        description: "Dừng ghi khi thư mục video đạt ngưỡng GB"
+        description: "Dừng ghi khi tổng dữ liệu đạt ngưỡng GB (mặc định 14 GB, tự chia gói ≤ 9.5 GB/Artifact)"
         required: false
-        default: "10.0"
-      zip_part_gb:
-        description: "Dung lượng tối đa mỗi file zip (GB)"
-        required: false
-        default: "1.8"
+        default: "14.0"
       usernames:
-        description: "Ghi đè danh sách ID (để trống = dùng toàn bộ usernames.txt)"
+        description: "Ghi đè danh sách ID (ví dụ: 1110178289; để trống = dùng toàn bộ usernames.txt)"
         required: false
         default: ""
+      auto_pick:
+        description: "Tự quét chọn thêm acc nữ bù theo điểm khán giả (nên để false trên GHA để tránh rate-limit IP)"
+        type: boolean
+        required: false
+        default: false
+      target_live:
+        description: "Số luồng LIVE tối thiểu (khi auto_pick=true)"
+        required: false
+        default: "20"
       upload_target:
-        description: "Nơi lưu file zip sau khi ghi"
+        description: "Nơi lưu MP4 sau khi job gộp hoàn tất"
         type: choice
         options:
           - artifact
           - release
         default: artifact
       retention_days:
-        description: "Số ngày giữ Artifact (khi chọn artifact)"
+        description: "Số ngày giữ Artifact MP4"
         required: false
         default: "7"
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
+  # ===== JOB 1: CHỈ GHI HÌNH & CHIA GÓI .flv (≤ 9.5 GB/gói) SANG JOB 2 =====
   record:
+    name: "1. Record (.flv)"
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    outputs:
+      has_raw: ${{ steps.split_raw.outputs.has_raw }}
+      p1: ${{ steps.split_raw.outputs.p1 }}
+      p2: ${{ steps.split_raw.outputs.p2 }}
+      p3: ${{ steps.split_raw.outputs.p3 }}
+      p4: ${{ steps.split_raw.outputs.p4 }}
+      p5: ${{ steps.split_raw.outputs.p5 }}
     env:
-      SREC_RELEASE: rust-srec-v0.9.0
+      SREC_RELEASE: rust-srec-v0.9.3
       WORK_DIR: /tmp/bigo_gha
     steps:
       - uses: actions/checkout@v4
@@ -48,58 +63,214 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cài ffmpeg, requests và tải rust-srec
+      - name: Cài requests và tải rust-srec
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
           pip install -q requests
-          mkdir -p "$WORK_DIR/bin" "$WORK_DIR/records" "$WORK_DIR/zips" "$WORK_DIR/srec_home"
+          if [ "${{ inputs.auto_pick }}" = "true" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+            pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch playwright "transformers>=4.45" sentencepiece protobuf pillow
+            python -m playwright install --with-deps chromium
+          fi
+          mkdir -p "$WORK_DIR/bin" "$WORK_DIR/records/raw" "$WORK_DIR/srec_home"
           curl -sSL -o "$WORK_DIR/bin/rust-srec" \
             "https://github.com/hua0512/rust-srec/releases/download/${SREC_RELEASE}/rust-srec-x86_64-unknown-linux-gnu"
           chmod +x "$WORK_DIR/bin/rust-srec"
 
-      - name: Ghi hình và gộp video
+      - name: Ghi hình livestream (.flv)
+        env:
+          CF_PROXY_HOST: ${{ secrets.CF_PROXY_HOST }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          BIGO_COOKIE: ${{ secrets.BIGO_COOKIE }}
         run: |
+          AUTO_ARGS=""
+          if [ "${{ inputs.auto_pick }}" = "true" ]; then
+            AUTO_ARGS="--auto-pick --target-live ${{ inputs.target_live }}"
+          fi
           python -u tools/record_gha.py \
+            --mode record \
             --srec "$WORK_DIR/bin/rust-srec" \
             --usernames-file usernames.txt \
             --usernames "${{ inputs.usernames }}" \
             --save-dir "$WORK_DIR/records" \
-            --zip-dir "$WORK_DIR/zips" \
             --srec-home "$WORK_DIR/srec_home" \
             --record-hours "${{ inputs.record_hours }}" \
             --max-output-gb "${{ inputs.max_output_gb }}" \
-            --zip-part-gb "${{ inputs.zip_part_gb }}"
+            $AUTO_ARGS
 
-      - name: Kiểm tra file zip đầu ra
-        id: check_zips
+      - name: Chia .flv thành các gói ≤ 9.5 GB để chuyển sang Job 2
+        id: split_raw
         if: always()
         run: |
-          shopt -s nullglob
-          files=("$WORK_DIR/zips"/*.zip)
-          if [ ${#files[@]} -gt 0 ]; then
-            echo "has_zips=true" >> "$GITHUB_OUTPUT"
-            ls -lh "${files[@]}"
-          else
-            echo "has_zips=false" >> "$GITHUB_OUTPUT"
-            echo "Không có file zip nào được tạo."
-          fi
+          python - << 'EOF'
+          import glob, os, shutil
+          raw_dir = "/tmp/bigo_gha/records/raw"
+          parts_root = "/tmp/bigo_gha/raw_parts"
+          files = sorted(
+              glob.glob(f"{raw_dir}/*.flv") + glob.glob(f"{raw_dir}/*.ts")
+              + glob.glob(f"{raw_dir}/*/*.flv") + glob.glob(f"{raw_dir}/*/*.ts")
+          )
+          max_bytes = int(9.5 * 1e9)
+          part_idx, cur_bytes = 1, 0
+          used = set()
+          for f in files:
+              sz = os.path.getsize(f)
+              if cur_bytes and cur_bytes + sz > max_bytes and part_idx < 5:
+                  part_idx += 1
+                  cur_bytes = 0
+              d = f"{parts_root}/part_{part_idx}"
+              os.makedirs(d, exist_ok=True)
+              shutil.move(f, f"{d}/{os.path.basename(f)}")
+              cur_bytes += sz
+              used.add(part_idx)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"has_raw={'true' if files else 'false'}\n")
+              for i in range(1, 6):
+                  out.write(f"p{i}={'true' if i in used else 'false'}\n")
+          print(f"Đã chia {len(files)} file .flv vào {len(used)} gói.")
+          EOF
 
-      - name: Tải lên GitHub Actions Artifact
-        if: always() && steps.check_zips.outputs.has_zips == 'true' && inputs.upload_target == 'artifact'
+      - name: Đẩy gói video thô tạm #1
+        if: always() && steps.split_raw.outputs.p1 == 'true'
         uses: actions/upload-artifact@v4
-        with:
-          name: bigo-videos-${{ github.run_id }}
-          path: /tmp/bigo_gha/zips/*.zip
-          retention-days: ${{ inputs.retention_days }}
-          compression-level: 0
+        with: { name: "bigo-raw-${{ github.run_id }}-part1", path: "/tmp/bigo_gha/raw_parts/part_1/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #2
+        if: always() && steps.split_raw.outputs.p2 == 'true'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-raw-${{ github.run_id }}-part2", path: "/tmp/bigo_gha/raw_parts/part_2/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #3
+        if: always() && steps.split_raw.outputs.p3 == 'true'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-raw-${{ github.run_id }}-part3", path: "/tmp/bigo_gha/raw_parts/part_3/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #4
+        if: always() && steps.split_raw.outputs.p4 == 'true'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-raw-${{ github.run_id }}-part4", path: "/tmp/bigo_gha/raw_parts/part_4/*", retention-days: 1, compression-level: 0 }
+      - name: Đẩy gói video thô tạm #5
+        if: always() && steps.split_raw.outputs.p5 == 'true'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-raw-${{ github.run_id }}-part5", path: "/tmp/bigo_gha/raw_parts/part_5/*", retention-days: 1, compression-level: 0 }
 
-      - name: Tạo GitHub Release đính kèm file zip
-        if: always() && steps.check_zips.outputs.has_zips == 'true' && inputs.upload_target == 'release'
+  # ===== JOB 2: ĐỢI JOB 1 XONG -> XÓA RAW ARTIFACT -> GỘP SONG SONG -> LƯU MP4 (≤ 9.5 GB/gói) =====
+  merge:
+    name: "2. Fast Merge -> MP4"
+    needs: record
+    if: always() && needs.record.outputs.has_raw == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      WORK_DIR: /tmp/bigo_merge
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài ffmpeg và requests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q requests
+          mkdir -p "$WORK_DIR/records/raw" "$WORK_DIR/zips"
+
+      - name: Tải toàn bộ .flv thô từ Job 1
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bigo-raw-${{ github.run_id }}-*
+          path: /tmp/bigo_merge/records/raw
+          merge-multiple: true
+
+      - name: Xóa toàn bộ Artifact .flv thô ngay sau khi tải (chỉ giữ MP4 cho nhẹ)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for ART_ID in $(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq ".artifacts[] | select(.name | startswith(\"bigo-raw-${GITHUB_RUN_ID}-\")) | .id"); do
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ART_ID}"
+            echo "Đã xóa Artifact trung gian id=${ART_ID}."
+          done
+
+      - name: Gộp song song thành MP4 (copy nhanh / ultrafast)
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.upload_target }}" = "release" ]; then
+            EXTRA_ARGS="--make-zips --zip-dir $WORK_DIR/zips --zip-part-gb 1.8"
+          fi
+          python -u tools/record_gha.py \
+            --mode merge \
+            --save-dir "$WORK_DIR/records" \
+            --workers 4 \
+            $EXTRA_ARGS
+
+      - name: Chia MP4 thành các gói ≤ 9.5 GB
+        id: split_out
+        if: always()
+        run: |
+          python - << 'EOF'
+          import glob, os, shutil
+          upload_target = "${{ inputs.upload_target }}"
+          if upload_target == "release":
+              files = sorted(glob.glob("/tmp/bigo_merge/zips/*.zip"))
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write(f"has_out={'true' if files else 'false'}\n")
+                  for i in range(1, 6):
+                      out.write(f"p{i}=false\n")
+          else:
+              files = (
+                  sorted(glob.glob("/tmp/bigo_merge/records/*.mp4"))
+                  + sorted(glob.glob("/tmp/bigo_merge/records/raw/failed/*.flv"))
+                  + sorted(glob.glob("/tmp/bigo_merge/records/raw/failed/*.ts"))
+              )
+              parts_root = "/tmp/bigo_merge/mp4_parts"
+              max_bytes = int(9.5 * 1e9)
+              part_idx, cur_bytes = 1, 0
+              used = set()
+              for f in files:
+                  sz = os.path.getsize(f)
+                  if cur_bytes and cur_bytes + sz > max_bytes and part_idx < 5:
+                      part_idx += 1
+                      cur_bytes = 0
+                  d = f"{parts_root}/part_{part_idx}"
+                  os.makedirs(d, exist_ok=True)
+                  shutil.move(f, f"{d}/{os.path.basename(f)}")
+                  cur_bytes += sz
+                  used.add(part_idx)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write(f"has_out={'true' if files else 'false'}\n")
+                  for i in range(1, 6):
+                      out.write(f"p{i}={'true' if i in used else 'false'}\n")
+              print(f"Đã chia {len(files)} file đầu ra vào {len(used)} gói Artifact (≤ 9.5 GB/gói).")
+          EOF
+
+      - name: Lưu Artifact MP4 #1
+        if: always() && steps.split_out.outputs.p1 == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-mp4-${{ github.run_id }}-part1", path: "/tmp/bigo_merge/mp4_parts/part_1/*", retention-days: "${{ inputs.retention_days }}", compression-level: 0 }
+      - name: Lưu Artifact MP4 #2
+        if: always() && steps.split_out.outputs.p2 == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-mp4-${{ github.run_id }}-part2", path: "/tmp/bigo_merge/mp4_parts/part_2/*", retention-days: "${{ inputs.retention_days }}", compression-level: 0 }
+      - name: Lưu Artifact MP4 #3
+        if: always() && steps.split_out.outputs.p3 == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-mp4-${{ github.run_id }}-part3", path: "/tmp/bigo_merge/mp4_parts/part_3/*", retention-days: "${{ inputs.retention_days }}", compression-level: 0 }
+      - name: Lưu Artifact MP4 #4
+        if: always() && steps.split_out.outputs.p4 == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-mp4-${{ github.run_id }}-part4", path: "/tmp/bigo_merge/mp4_parts/part_4/*", retention-days: "${{ inputs.retention_days }}", compression-level: 0 }
+      - name: Lưu Artifact MP4 #5
+        if: always() && steps.split_out.outputs.p5 == 'true' && inputs.upload_target == 'artifact'
+        uses: actions/upload-artifact@v4
+        with: { name: "bigo-mp4-${{ github.run_id }}-part5", path: "/tmp/bigo_merge/mp4_parts/part_5/*", retention-days: "${{ inputs.retention_days }}", compression-level: 0 }
+
+      - name: Tạo GitHub Release đính kèm file ZIP
+        if: always() && steps.split_out.outputs.has_out == 'true' && inputs.upload_target == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="rec-$(TZ=Asia/Ho_Chi_Minh date +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
           gh release create "$TAG" "$WORK_DIR"/zips/*.zip \
             --title "Bigo Live ${TAG}" \
-            --notes "Ghi tự động qua GitHub Actions (run #${GITHUB_RUN_NUMBER})."
+            --notes "Ghi và gộp tự động qua GitHub Actions 2-job (run #${GITHUB_RUN_NUMBER})."

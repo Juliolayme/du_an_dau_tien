@@ -4,7 +4,7 @@
 set -euo pipefail
 
 APP_DIR="/opt/bigo-vps"
-SREC_RELEASE="rust-srec-v0.9.0"
+SREC_RELEASE="rust-srec-v0.9.3"
 WEB_PORT="${WEB_PORT:-8080}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin123}"
 MAX_VIDEOS_PER_DAY="${MAX_VIDEOS_PER_DAY:-20}"

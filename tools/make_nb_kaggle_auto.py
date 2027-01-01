@@ -255,7 +255,7 @@ MERGE_SIZE      = (540, 900)  # khung khi phải encode lại (các đoạn khá
 ZIP_PART_GB     = 2.0     # mỗi file zip tối đa bao nhiêu GB
 DELETE_AFTER_ZIP = True   # đã vào zip thì xoá MP4 (để đủ chỗ)
 MAX_OUTPUT_GB   = 17      # dừng ghi khi /kaggle/working gần đầy (giới hạn 20 GB)
-RELEASE       = "rust-srec-v0.9.0"
+RELEASE       = "rust-srec-v0.9.3"
 ''')
 
 code(r'''
