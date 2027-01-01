@@ -7,6 +7,7 @@
 - `--mode all`: chạy gộp cả hai trong 1 bước.
 """
 import argparse
+import collections
 import concurrent.futures
 import datetime
 import glob
@@ -17,6 +18,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,11 +34,15 @@ SEG = re.compile(r"(.+?)-(\d{8}-\d{6})-(.*)\.(flv|ts)$", re.S | re.I)
 
 
 def find_raw_segments(raw_dir: Path) -> list[str]:
-    out = []
-    for ext in ("*.flv", "*.ts"):
-        out.extend(glob.glob(str(raw_dir / ext)))
-        out.extend(glob.glob(str(raw_dir / "*" / ext)))
-    return sorted(set(out))
+    """Mọi đoạn .flv/.ts trong raw/ (kể cả thư mục con), trừ failed/ và merged/ để không gộp lại file đã xử lý."""
+    raw_dir = Path(raw_dir)
+    return sorted(
+        str(p) for p in raw_dir.rglob("*")
+        if p.suffix.lower() in (".flv", ".ts") and p.is_file()
+        and p.relative_to(raw_dir).parts[0] not in ("failed", "merged")
+    )
+
+
 STOP_REQUESTED = False
 
 
@@ -204,6 +210,27 @@ class Merger:
         w, h = self.merge_size
         run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)
 
+        # .flv và .ts có mốc thời gian khác nhau, nối thẳng sẽ ra video sai thời lượng -> đưa hết về .ts trước
+        remuxed = []
+        if len({os.path.splitext(f)[1].lower() for f, *_ in part}) > 1:
+            conv = []
+            for i, (f, dur, q, a) in enumerate(part):
+                if not f.lower().endswith(".ts"):
+                    ts = self.tmp_dir / f"remux_{tid}_{i}.ts"
+                    p = run(["ffmpeg", "-v", "error", "-y", "-i", f, "-c", "copy", "-f", "mpegts", str(ts)])
+                    if p.returncode:
+                        return None, p.stderr[-400:]
+                    remuxed.append(ts)
+                    f = str(ts)
+                conv.append((f, dur, q, a))
+            part = conv
+        try:
+            return self._merge_parts(part, out, tmp, w, h, run, tid)
+        finally:
+            for ts in remuxed:
+                ts.unlink(missing_ok=True)
+
+    def _merge_parts(self, part, out: Path, tmp: Path, w: int, h: int, run, tid: int) -> tuple[str | None, str]:
         # Trường hợp 1: cùng codec & độ phân giải -> nối thẳng -c copy (nhanh nhất, < 1 giây)
         if len({q for _, _, q, _ in part}) == 1:
             if len(part) == 1:
@@ -402,6 +429,72 @@ def _parse_proxy_config(proxy_url: str) -> dict | None:
     return cfg
 
 
+PROFILE_API = "https://ta.bigo.tv/official_website/OUserCenter/getUserInfoStudio"
+SIGNED_OUT_CODE = 700001  # mã Bigo trả về khi cookie không còn đăng nhập
+ACCOUNT_API = "https://ta.bigo.tv/official_website/usercenter/getUserInfo"
+
+
+def annotate(level: str, msg: str):
+    """In ra log; trên GitHub Actions thì hiện luôn ở đầu trang Summary của lần chạy."""
+    print(f"::{level} title=Ghi hình Bigo::{msg}" if os.environ.get("GITHUB_ACTIONS") else msg, flush=True)
+
+
+def alive_ids(ids: list[str]) -> set[str] | None:
+    """Các ID đang live theo hồ sơ công khai của Bigo (hỏi thẳng, không qua rust-srec). None = không hỏi được."""
+    def ask(u):
+        try:
+            d = requests.get(PROFILE_API, params={"bigoId": u}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15).json()
+            return (d.get("data") or {}).get("alive") == 1 if d.get("code") == 0 else None
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        res = dict(zip(ids, ex.map(ask, ids)))
+    if all(v is None for v in res.values()):
+        return None
+    return {u for u, v in res.items() if v}
+
+
+def proxy_works(proxy_url: str, tries: int = 3) -> bool:
+    """Proxy có ra được Bigo không."""
+    for i in range(tries):
+        if i:
+            time.sleep(5)
+        try:
+            r = requests.get(PROFILE_API, params={"bigoId": "1110178289"}, timeout=20,
+                             proxies={"http": proxy_url, "https": proxy_url})
+            if r.status_code == 200 and "code" in r.json():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def cookie_signed_in(cookie: str, proxy_url: str = "") -> bool | None:
+    """True/False: cookie còn/hết đăng nhập; None: không kiểm tra được."""
+    m = re.search(r"uniqid=([^;\s]+)", cookie)
+    value = f"uniqid={m.group(1)}" if m else cookie if "=" in cookie else f"uniqid={cookie}"
+    try:
+        r = requests.get(ACCOUNT_API, timeout=20, proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None, headers={
+            "User-Agent": "Mozilla/5.0", "Origin": "https://www.bigo.tv", "Referer": "https://www.bigo.tv/", "Cookie": value})
+        code = r.json().get("code")
+    except Exception:
+        return None
+    return True if code == 0 else False if code == SIGNED_OUT_CODE else None
+
+
+def srec_reasons(log_file: Path, top: int = 6) -> list[tuple[str, int]]:
+    """Gom các lý do không ghi được trong log rust-srec, nhiều nhất đứng đầu."""
+    if not log_file.exists():
+        return []
+    cnt = collections.Counter()
+    for line in log_file.read_text(errors="replace").splitlines():
+        m = re.search(r"(?:unavailable .*?reason=|login failed .*?error=|probe failed .*?error=)(.+)$", re.sub(r"\x1b\[[0-9;]*m", "", line))
+        if m and "a moment ago" not in m.group(1):  # câu này chỉ nhắc lại lỗi ngay trước đó
+            cnt[m.group(1).strip()[:160]] += 1
+    return cnt.most_common(top)
+
+
 def start_cf_proxy_tunnel(cf_host: str, local_port: int = 8888) -> subprocess.Popen | None:
     if not cf_host or not cf_host.strip():
         return None
@@ -524,7 +617,8 @@ def add_streamer(u: str, port: int, priority: str = "HIGH"):
     )
 
 
-def run_record(args, merge_during: bool = False):
+def run_record(args, merge_during: bool = False) -> int:
+    """Trả về mã thoát: 1 nếu đáng ra phải có video mà không ghi được gì."""
     ids = load_usernames(args.usernames, Path(args.usernames_file))
     save_dir = Path(args.save_dir)
     srec_home = Path(args.srec_home)
@@ -551,6 +645,17 @@ def run_record(args, merge_during: bool = False):
     if proxy_url:
         pu = urllib.parse.urlparse(proxy_url)
         print(f"[PROXY] Đang định tuyến rust-srec qua {pu.scheme}://{pu.hostname}:{pu.port}", flush=True)
+
+    if proxy_url and not proxy_works(proxy_url):
+        stop_srec(cf_proc)
+        annotate("error", "Proxy không ra được Bigo (máy Lenovo tắt/ngủ, chưa chạy lenovo_proxy.py, cloudflared tắt, hoặc PROXY_URL sai "
+                          "mật khẩu). Dừng ngay, chưa ghi gì.")
+        return 1
+    signed_in = cookie_signed_in(bigo_cookie, proxy_url) if bigo_cookie else None
+    if signed_in is False:
+        annotate("warning", "BIGO_COOKIE đã hết đăng nhập. Hãy đăng nhập lại bigo.tv, lấy uniqid mới và cập nhật secret.")
+    elif signed_in:
+        print("[AUTH] BIGO_COOKIE còn đăng nhập.", flush=True)
 
     # --- Theo dõi khán giả & tự tìm acc bù (khi --auto-pick) ---
     view_history: dict[str, list[tuple[float, int]]] = {}
@@ -767,6 +872,10 @@ def run_record(args, merge_during: bool = False):
     next_track = 0.0
     next_scan = 0.0
     blocked_since: float | None = None
+    proxy_bad_since: float | None = None
+    seen_alive: set[str] = set()
+    stop_reason = ""
+    kept = 0
     try:
         ensure_running()
         while not STOP_REQUESTED:
@@ -793,7 +902,7 @@ def run_record(args, merge_during: bool = False):
             free_gb = shutil.disk_usage(save_dir).free / 1e9
             left = max(int(deadline - time.time()), 0)
             flv_cnt = len(find_raw_segments(raw_dir))
-            live, errs = [], set()
+            live, errs, all_s = [], set(), []
             try:
                 all_s = streamers(args.port)
                 live = [s["name"] for s in all_s if s.get("state") == "LIVE"]
@@ -810,20 +919,31 @@ def run_record(args, merge_during: bool = False):
             if time.time() >= deadline:
                 print("Hết thời gian ghi (record_hours).", flush=True)
                 break
-            is_ip_blocked = (
-                flv_cnt == 0
-                and not live
-                and any(("authentication" in e.lower() or "rate_limited" in e.lower()) for e in errs)
-            )
-            if is_ip_blocked:
+            if proxy_url and not proxy_works(proxy_url, tries=1):
+                proxy_bad_since = proxy_bad_since or time.time()
+                print("⚠ Proxy không ra được Bigo.", flush=True)
+                if args.fail_fast_min > 0 and time.time() - proxy_bad_since >= args.fail_fast_min * 60:
+                    stop_reason = f"Proxy mất kết nối hơn {args.fail_fast_min:.0f} phút"
+                    break
+            else:
+                proxy_bad_since = None
+            # Chưa có dữ liệu nào: hỏi thẳng Bigo xem có ai live, không dựa vào trạng thái của rust-srec
+            is_blocked = False
+            if flv_cnt == 0:
+                watching = [s["name"] for s in all_s if s["enabled"]] or ids
+                on_air = alive_ids(watching)
+                if on_air is None:
+                    is_blocked = not live and any(("authentication" in e.lower() or "rate_limited" in e.lower()) for e in errs)
+                elif on_air:
+                    seen_alive |= on_air
+                    failing = {s["name"] for s in all_s if s.get("last_error")}
+                    # 1-2 người live mà chưa có lỗi thì chờ thêm: có thể vừa lên live hoặc phòng riêng
+                    is_blocked = len(on_air) >= 3 or on_air <= failing
+                    print(f"⚠ Bigo báo {len(on_air)} người đang live nhưng chưa ghi được file nào: {', '.join(sorted(on_air))}", flush=True)
+            if is_blocked:
                 blocked_since = blocked_since or time.time()
-                blocked_min = (time.time() - blocked_since) / 60
-                if args.fail_fast_min > 0 and blocked_min >= args.fail_fast_min:
-                    print(
-                        f"⛔ IP runner bị Bigo chặn liên tục ({blocked_min:.0f} phút: authentication/rate_limited, 0 .flv) "
-                        "-> tự dừng sớm để không tốn phút GitHub Actions.",
-                        flush=True,
-                    )
+                if args.fail_fast_min > 0 and time.time() - blocked_since >= args.fail_fast_min * 60:
+                    stop_reason = f"Có người live nhưng không ghi được gì suốt {args.fail_fast_min:.0f} phút"
                     break
             else:
                 blocked_since = None
@@ -841,18 +961,15 @@ def run_record(args, merge_during: bool = False):
                 time.sleep(1)
     finally:
         print("\n[RECORD] Dừng rust-srec...", flush=True)
-        if (srec_home / "server.out").exists():
-            lines = [l for l in (srec_home / "server.out").read_text(errors="replace").splitlines()
-                     if any(k in l for k in ("WARN", "ERROR", "bigo", "proxy", "Proxy", "auth"))]
-            if lines:
-                print("=== rust-srec diagnostic log (last 15) ===", flush=True)
-                for l in lines[-15:]:
-                    print(" ", l[:220], flush=True)
+        reasons = srec_reasons(srec_home / "server.out")
+        if reasons:
+            print("=== Lý do rust-srec không ghi được (số lần) ===", flush=True)
+            for msg, n in reasons:
+                print(f"  {n:>4} x {msg}", flush=True)
         stop_srec(proc)
         stop_srec(cf_proc)
         time.sleep(3)
         # Xóa file đoạn rỗng < 10 KB trước khi đóng gói chuyển sang job merge
-        kept = 0
         for f in find_raw_segments(raw_dir):
             if os.path.getsize(f) < 10_000:
                 os.remove(f)
@@ -861,6 +978,26 @@ def run_record(args, merge_during: bool = False):
         print(f"[RECORD] Hoàn tất: còn {kept} file video thô (.flv/.ts) hợp lệ ({dir_size_gb(raw_dir):.2f} GB).", flush=True)
         if merger:
             merger.cleanup()
+
+    if kept or glob.glob(str(save_dir / "*.mp4")):
+        if stop_reason:
+            annotate("warning", f"{stop_reason}: dừng sớm, giữ lại phần đã ghi.")
+        return 0
+    if STOP_REQUESTED:
+        return 0
+    if not (stop_reason or seen_alive):
+        annotate("warning", "Không có video: không ai trong danh sách live trong lúc ghi.")
+        return 0
+    why = f" Lỗi chính: {reasons[0][0]}." if reasons else ""
+    if not proxy_url and not bigo_cookie:
+        hint = " Máy GitHub bị Bigo từ chối nếu thiếu cả hai secret BIGO_COOKIE và CF_PROXY_HOST/PROXY_URL."
+    elif signed_in is False:
+        hint = " BIGO_COOKIE đã hết đăng nhập, hãy cập nhật secret."
+    else:
+        hint = " Kiểm tra lại BIGO_COOKIE và proxy."
+    who = f" ({len(seen_alive)} người live: {', '.join(sorted(seen_alive))})" if seen_alive else ""
+    annotate("error", f"{stop_reason or 'Có người live nhưng không ghi được video nào'}{who}.{why}{hint}")
+    return 1
 
 
 def run_merge(args):
@@ -914,7 +1051,7 @@ def main():
     ap.add_argument("--min-audience", type=float, default=40.0)
     ap.add_argument("--min-conf", type=float, default=0.45)
     ap.add_argument("--recheck-hours", type=float, default=3.0)
-    ap.add_argument("--fail-fast-min", type=float, default=12.0, help="Tự dừng sớm nếu IP bị Bigo chặn liên tục N phút (0 = tắt)")
+    ap.add_argument("--fail-fast-min", type=float, default=12.0, help="Tự dừng sớm nếu có người live mà không ghi được gì, hoặc proxy chết, liên tục N phút (0 = tắt)")
     ap.add_argument("--proxy-url", default="", help="Proxy URL (vd http://user:pass@127.0.0.1:8888; mặc định đọc từ env PROXY_URL)")
     ap.add_argument("--cf-proxy-host", default="", help="Cloudflare Tunnel TCP hostname (vd proxy.tamanhluxury.com; đọc từ env CF_PROXY_HOST)")
     ap.add_argument("--cf-proxy-port", type=int, default=8888, help="Cổng cục bộ cho cloudflared access tcp")
@@ -927,15 +1064,16 @@ def main():
     if args.mode == "record":
         if not args.srec:
             raise SystemExit("Thiếu --srec cho --mode record")
-        run_record(args, merge_during=False)
+        sys.exit(run_record(args, merge_during=False))
     elif args.mode == "merge":
         run_merge(args)
     else:
         if not args.srec:
             raise SystemExit("Thiếu --srec cho --mode all")
-        run_record(args, merge_during=True)
+        code = run_record(args, merge_during=True)
         args.make_zips = bool(args.zip_dir)
         run_merge(args)
+        sys.exit(code)
 
 
 if __name__ == "__main__":

@@ -107,8 +107,7 @@ jobs:
           raw_dir = "/tmp/bigo_gha/records/raw"
           parts_root = "/tmp/bigo_gha/raw_parts"
           files = sorted(
-              glob.glob(f"{raw_dir}/*.flv") + glob.glob(f"{raw_dir}/*.ts")
-              + glob.glob(f"{raw_dir}/*/*.flv") + glob.glob(f"{raw_dir}/*/*.ts")
+              glob.glob(f"{raw_dir}/**/*.flv", recursive=True) + glob.glob(f"{raw_dir}/**/*.ts", recursive=True)
           )
           max_bytes = int(9.5 * 1e9)
           part_idx, cur_bytes = 1, 0
